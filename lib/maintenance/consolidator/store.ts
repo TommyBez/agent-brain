@@ -5,7 +5,7 @@ import { BrainError, LINK_TYPES, MAX_PAGE_CHARACTERS } from "../../brain/types";
 import { assertOwner } from "../../brain/utils";
 import { canonicalJson, fingerprint } from "../../canonical-json";
 import { getPool, transaction } from "../../db";
-import { compactRecord } from "./compact-record";
+import { compactEvaluationFields, compactRecord } from "./compact-record";
 import { type RecordKey, recordKeys } from "./keys";
 import { hydrateSnapshot } from "./snapshot";
 import type {
@@ -279,14 +279,8 @@ export async function beginConsolidationRun(
 const pickPayload = `(SELECT COALESCE(jsonb_object_agg(field, payload->field), '{}'::jsonb)
     FROM unnest($3::text[]) AS fields(field) WHERE payload ? field)`;
 
-const evaluationFields = [
-  "answers",
-  "model",
-  "inputTokens",
-  "outputTokens",
-] as const satisfies readonly (keyof Evaluation)[];
 const splitFields = [
-  ...evaluationFields,
+  ...compactEvaluationFields,
   "providerMetadata",
 ] as const satisfies readonly (keyof Evaluation)[];
 
@@ -309,7 +303,7 @@ export async function findConsolidationEvaluation(
     [
       ownerId,
       key,
-      includeSplitMetadata ? splitFields : evaluationFields,
+      includeSplitMetadata ? splitFields : compactEvaluationFields,
       runId ?? null,
     ],
   );

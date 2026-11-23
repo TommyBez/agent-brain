@@ -4,8 +4,12 @@ import test from "node:test";
 import { readConsolidationPages } from "../lib/brain/consolidation";
 import { fingerprint } from "../lib/canonical-json";
 import { getPool } from "../lib/db";
+import type { CompactJudgment } from "../lib/maintenance/consolidator/compact-record";
 import { evaluationCacheKey } from "../lib/maintenance/consolidator/evaluation-cache";
-import { JEV_MODEL } from "../lib/maintenance/consolidator/jev";
+import {
+  JEV_MODEL,
+  parseEvaluation,
+} from "../lib/maintenance/consolidator/jev";
 import { recordKeys } from "../lib/maintenance/consolidator/keys";
 import { planOperations } from "../lib/maintenance/consolidator/planner";
 import { evidencePage } from "../lib/maintenance/consolidator/projections";
@@ -16,11 +20,15 @@ import {
   createAnalysisTasks,
 } from "../lib/maintenance/consolidator/snapshot";
 import * as steps from "../lib/maintenance/consolidator/steps";
-import { saveConsolidationRecord } from "../lib/maintenance/consolidator/store";
-import type {
-  AnalysisResult,
-  Answer,
-  EvaluationRequest,
+import {
+  readConsolidationRecord,
+  saveConsolidationRecord,
+} from "../lib/maintenance/consolidator/store";
+import {
+  type AnalysisResult,
+  type Answer,
+  type EvaluationRequest,
+  POLICY,
 } from "../lib/maintenance/consolidator/types";
 
 const owner = "consolidation-egress-fixture";
@@ -79,6 +87,15 @@ function answersFor(request: EvaluationRequest): Record<string, Answer> {
   );
 }
 
+function evaluationResponse(request: EvaluationRequest) {
+  return {
+    model: JEV_MODEL,
+    answers: answersFor(request),
+    usage: { inputTokens: 100, outputTokens: 0 },
+    providerMetadata: { gateway: { cost: "0.0000042" } },
+  };
+}
+
 test(
   "nightly consolidation matches baseline tasks, decisions, and writes",
   { skip: !process.env.BRAIN_TEST_DATABASE_URL },
@@ -100,20 +117,6 @@ test(
       createRequire(import.meta.url)("next/cache"),
       "revalidateTag",
       () => {},
-    );
-    t.mock.method(
-      globalThis,
-      "fetch",
-      async (url: string | URL | Request, init?: RequestInit) => {
-        assert.match(String(url), /\/evaluate$/);
-        const request = JSON.parse(String(init?.body)) as EvaluationRequest;
-        return Response.json({
-          model: JEV_MODEL,
-          answers: answersFor(request),
-          usage: { inputTokens: 100, outputTokens: 0 },
-          providerMetadata: { gateway: { cost: "0.0000042" } },
-        });
-      },
     );
     const pool = getPool();
     t.after(async () => {
@@ -155,7 +158,7 @@ test(
         "source",
         "decision",
         "Source",
-        "Rina joined Atlas in May. See /pages/unrelated/.",
+        "Rina joined Atlas in May. See /pages/unrelated/.\n\nRina joined Atlas in May.",
       ],
       [
         unrelated,
@@ -172,23 +175,18 @@ test(
       );
 
     const snapshot = buildSnapshot(await readConsolidationPages(owner));
-    const pair = createAnalysisTasks(snapshot).find(
-      (task) => task.pageIds.join() === [person, company].join(),
-    );
-    assert.ok(pair);
+    const snapshotTasks = createAnalysisTasks(snapshot);
     const request = {
       state: { pages: snapshot.pages.slice(0, 2).map(evidencePage) },
       questions: screeningQuestions(true),
     };
     await saveConsolidationRecord(owner, "cache", evaluationCacheKey(request), {
-      answers: answersFor(request),
-      model: JEV_MODEL,
+      ...parseEvaluation(request, evaluationResponse(request)),
       inputTokens: null,
-      outputTokens: 0,
       providerMetadata: { trace: "synthetic".repeat(900) },
     });
 
-    const cachedTask = createAnalysisTasks(snapshot).find(
+    const cachedTask = snapshotTasks.find(
       (task) => task.pageIds.join() === [company, source].join(),
     );
     assert.ok(cachedTask);
@@ -235,6 +233,130 @@ test(
       },
     );
 
+    const dedupTask = snapshotTasks.find(
+      (task) => task.kind === "document" && task.pageIds[0] === source,
+    );
+    const [retained, duplicate] = snapshot.units.filter(
+      ({ pageId, text }) => pageId === source && text.trim(),
+    );
+    assert.ok(dedupTask && retained && duplicate);
+    const dedupAnalysis: AnalysisResult = {
+      taskId: dedupTask.id,
+      status: "complete",
+      judgments: [],
+      findings: [
+        {
+          id: "fixture-deduplication",
+          kind: "deduplicate",
+          status: "supported",
+          pageIds: [source],
+          unitIds: [retained.id, duplicate.id],
+          evidenceUnitIds: [retained.id, duplicate.id],
+          retainedUnitId: retained.id,
+          goal: "Keep the documented joining date once.",
+        },
+      ],
+    };
+    await saveConsolidationRecord(
+      owner,
+      "cache",
+      recordKeys.analysis(dedupTask.id),
+      dedupAnalysis,
+    );
+    const [dedupPlan] = planOperations(snapshot, [dedupAnalysis]);
+    assert.ok(dedupPlan);
+    let verificationCalls = 0;
+    t.mock.method(
+      globalThis,
+      "fetch",
+      async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith("/chat/completions"))
+          return Response.json({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content: JSON.stringify({
+                    patches: [
+                      { pageId: source, unitId: duplicate.id, after: "" },
+                    ],
+                    links: [],
+                    noChange: false,
+                    summaryPatches: [],
+                  }),
+                },
+              },
+            ],
+            providerMetadata: { gateway: { cost: "0.0000042" } },
+          });
+        assert.match(String(url), /\/evaluate$/);
+        const request = JSON.parse(String(init?.body)) as EvaluationRequest;
+        if (Object.hasOwn(request.state as object, "operation"))
+          verificationCalls++;
+        return Response.json(evaluationResponse(request));
+      },
+    );
+
+    type StoredVerification = { judgments: CompactJudgment[] };
+    let firstVerification: StoredVerification | null = null;
+    await t.test(
+      "a deduplication review can retry from cached evaluations",
+      async () => {
+        const retryRun = "review-retry";
+        const { id } = await steps.snapshotConsolidation(owner, retryRun);
+        const draft = await steps.draftConsolidation(
+          owner,
+          retryRun,
+          id,
+          dedupPlan,
+          0,
+        );
+        assert.ok("patches" in draft);
+        const first = await steps.reviewConsolidation(
+          owner,
+          retryRun,
+          id,
+          dedupPlan,
+          draft,
+        );
+        assert.ok("verification" in first && first.changeSet);
+        assert.equal(first.verification.status, "accepted");
+        const key = recordKeys.verification(
+          fingerprint({ changeSet: first.changeSet, policy: POLICY.version }),
+        );
+        firstVerification = await readConsolidationRecord<StoredVerification>(
+          owner,
+          retryRun,
+          key,
+        );
+        assert.ok(firstVerification?.judgments.length);
+        for (const { promptVersion } of firstVerification.judgments)
+          assert.match(promptVersion ?? "", /^[0-9a-f]{64}$/);
+        const calls = verificationCalls;
+        assert.ok(
+          calls > 0,
+          "the first review must populate the verification cache",
+        );
+        // The record committed, but Workflow could retry before acknowledging the step.
+        assert.deepEqual(
+          await steps.reviewConsolidation(
+            owner,
+            retryRun,
+            id,
+            dedupPlan,
+            draft,
+          ),
+          first,
+        );
+        assert.equal(verificationCalls, calls);
+        assert.deepEqual(
+          await readConsolidationRecord(owner, retryRun, key),
+          firstVerification,
+        );
+      },
+    );
+
+    const seededVerificationCalls = verificationCalls;
     let tasks: unknown;
     const totals: Record<string, number> = {};
     t.mock.method(
@@ -290,10 +412,10 @@ test(
       )
     ).rows;
     assert.equal(summary.errors, 0);
-    assert.equal(summary.reusedTasks, 1);
+    assert.equal(summary.reusedTasks, 2);
     assert.equal(
       summary.writes,
-      1,
+      2,
       JSON.stringify({
         summary,
         decisions: records.filter(({ record_key }) =>
@@ -304,9 +426,9 @@ test(
     assert.equal(
       records.filter(({ record_key }) => record_key.startsWith("decision:"))
         .length,
-      1,
+      2,
     );
-    assert.equal(revisions.length, 1);
+    assert.equal(revisions.length, 2);
     const digests = {
       tasks: fingerprint(tasks),
       decisions: fingerprint(
@@ -320,15 +442,21 @@ test(
       pagesAndRevisions: fingerprint(stableWrites({ pages, revisions })),
     };
     console.log("Fixture output", JSON.stringify({ digests, totals, summary }));
+    assert.equal(verificationCalls, seededVerificationCalls);
+    const verification = records.find(
+      ({ record_key, payload }) =>
+        record_key.startsWith("verification:") && payload.judgments.length,
+    );
+    assert.deepEqual(verification?.payload, firstVerification);
     // Captured on 258fd8f with the same fixture and byte counter.
     assert.deepEqual(digests, {
-      tasks: "c3512a0c54156de15b7f156bec80d72b3913e4163be7460a277b6db9ae5db132",
+      tasks: "7d540774d945f82e237822e89f38b39ff2bdb0b1ff31bca576205a1d791dc301",
       decisions:
-        "0d87cadd2b0b090ca84b9e42d69fb26ef36edf2a9ab877f759d4b4f364d1cb96",
+        "afcac504733d85ab59aad82f0e8382bbaf69458061185b380dd29ee4f31142f2",
       records:
-        "2852d31e9b3d72192ed906ae5d041f8c69544755f15bcb3a14a136799c6dce21",
+        "36203055d9bf469673d5b54c449b09e80073627d72e4a562fdc3a695b2ac8ace",
       pagesAndRevisions:
-        "e565842e82e9e949717f17ae11b196e56c0e0b787d6f129311aa347b574859eb",
+        "a65baa39ef7a446ea2bcd9e1b2ea3a156650558cd4d84da17fefa517bbe3bce2",
     });
     for (const step of [
       "scan",

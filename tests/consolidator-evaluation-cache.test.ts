@@ -93,11 +93,7 @@ test("a later split failure preserves successful evaluations for a subsequent ru
   assert.deepEqual(Object.keys(result.answers), ["a", "b"]);
   assert.equal(result.inputTokens, 20);
   calls.length = 0;
-  const {
-    providerMetadata,
-    promptVersion: _promptVersion,
-    ...verdict
-  } = result;
+  const { providerMetadata, ...verdict } = result;
   assert.deepEqual(providerMetadata, {
     batches: [{ trace: "a" }, { trace: "b" }],
   });

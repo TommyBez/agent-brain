@@ -222,12 +222,7 @@ test(
         await evaluatePersisted(owner, "tonight", request, async () => {
           throw new Error("No paid JEV calls allowed");
         }),
-        {
-          answers: evaluation.answers,
-          model: evaluation.model,
-          inputTokens: evaluation.inputTokens,
-          outputTokens: evaluation.outputTokens,
-        },
+        evaluation,
       );
       assert.equal(provider.mock.callCount(), 0);
       // Once the analysis expires, its older evaluation may be pruned too.
