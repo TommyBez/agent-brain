@@ -11,7 +11,7 @@ import {
 import { evaluatePersisted } from "../consolidator/evaluation-cache";
 import { pageEvidenceFingerprint } from "../consolidator/snapshot";
 import {
-  findConsolidationRecords,
+  findExistingConsolidationRecords,
   saveConsolidationRecord,
 } from "../consolidator/store";
 import type { Evaluate } from "../consolidator/types";
@@ -112,7 +112,7 @@ export async function prepareKeeperHygiene(
     id: task.id,
     unitId: hygieneUnitId(task, fingerprints),
   }));
-  const done = await findConsolidationRecords(
+  const done = await findExistingConsolidationRecords(
     ownerId,
     units.map((unit) => keeperKeys.hygiene(unit.unitId)),
   );

@@ -9,7 +9,7 @@ import {
   createAnalysisTasks,
 } from "../lib/maintenance/consolidator/snapshot";
 import {
-  readConsolidationTaskSnapshot,
+  readConsolidationSnapshotPages,
   saveConsolidationRecord,
 } from "../lib/maintenance/consolidator/store";
 import type { EvaluationRequest } from "../lib/maintenance/consolidator/types";
@@ -57,11 +57,12 @@ test(
         recordKeys.snapshot(snapshot.id),
         snapshot,
       );
-      const scoped = await readConsolidationTaskSnapshot(
+      const scoped = await readConsolidationSnapshotPages(
         owner,
         "run",
         snapshot.id,
         task.pageIds,
+        true,
       );
       assert.ok(scoped);
       assert.deepEqual(scoped, {
@@ -72,11 +73,12 @@ test(
       assert.ok(
         JSON.stringify(scoped).length < JSON.stringify(snapshot).length / 10,
       );
-      const document = await readConsolidationTaskSnapshot(
+      const document = await readConsolidationSnapshotPages(
         owner,
         "run",
         snapshot.id,
         [b.id],
+        true,
       );
       assert.deepEqual(document, {
         ...snapshot,
@@ -105,20 +107,22 @@ test(
       );
       assert.deepEqual(after, before);
       assert.equal(
-        await readConsolidationTaskSnapshot(
+        await readConsolidationSnapshotPages(
           randomUUID(),
           "run",
           snapshot.id,
           task.pageIds,
+          true,
         ),
         null,
       );
       assert.equal(
-        await readConsolidationTaskSnapshot(
+        await readConsolidationSnapshotPages(
           owner,
           "other-run",
           snapshot.id,
           task.pageIds,
+          true,
         ),
         null,
       );

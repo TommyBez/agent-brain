@@ -14,12 +14,10 @@ import {
 } from "../lib/maintenance/consolidator/steps";
 import {
   readConsolidationRecord,
+  readConsolidationSnapshotPages,
   saveConsolidationRecord,
 } from "../lib/maintenance/consolidator/store";
-import type {
-  AnalysisResult,
-  Snapshot,
-} from "../lib/maintenance/consolidator/types";
+import type { AnalysisResult } from "../lib/maintenance/consolidator/types";
 import { residueAnalysis, storeFixture } from "./helpers/consolidator-store";
 
 test(
@@ -47,10 +45,11 @@ test(
             snapshot,
           );
           const tasks = createAnalysisTasks(snapshot);
-          const storedSnapshot = await readConsolidationRecord<Snapshot>(
+          const storedSnapshot = await readConsolidationSnapshotPages(
             owner,
             runId,
-            `snapshot:${snapshot.id}`,
+            snapshot.id,
+            snapshot.pages.map(({ id }) => id),
           );
           assert.ok(storedSnapshot);
           assert.deepEqual(

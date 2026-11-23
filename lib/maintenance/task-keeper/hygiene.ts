@@ -8,7 +8,7 @@ import {
   TERMINAL_TASK_STATUSES,
 } from "../../tasks/types";
 import { pageEvidenceFingerprint } from "../consolidator/snapshot";
-import { findConsolidationRecords } from "../consolidator/store";
+import { findExistingConsolidationRecords } from "../consolidator/store";
 import type { Evaluate, Question } from "../consolidator/types";
 import { askAll, probability } from "./evaluate";
 import { normalizeForFingerprint } from "./normalize";
@@ -544,7 +544,7 @@ export async function pendingDuplicatePairs(
   let after: { a: number; b: number } | null = null;
   while (pending.length < limit) {
     const page = await listDuplicatePairs(ownerId, { after });
-    const judged = await findConsolidationRecords(
+    const judged = await findExistingConsolidationRecords(
       ownerId,
       page.map((pair) => keeperKeys.duplicate(duplicateUnitId(pair))),
     );

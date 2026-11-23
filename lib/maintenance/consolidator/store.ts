@@ -6,9 +6,23 @@ import { assertOwner } from "../../brain/utils";
 import { canonicalJson, fingerprint } from "../../canonical-json";
 import { getPool, transaction } from "../../db";
 import { compactRecord } from "./compact-record";
-import { recordKeys } from "./keys";
-import { explicitReferences } from "./references";
-import type { ApplyResult, ChangeSet, Snapshot } from "./types";
+import { type RecordKey, recordKeys } from "./keys";
+import { hydrateSnapshot } from "./snapshot";
+import type {
+  AnalysisResult,
+  ApplyResult,
+  ChangeSet,
+  DecisionRecord,
+  Evaluation,
+  Snapshot,
+} from "./types";
+
+type SnapshotKey = ReturnType<typeof recordKeys.snapshot>;
+type ReadableRecordKey =
+  | Exclude<RecordKey, SnapshotKey>
+  | `task-keeper:${string}`
+  | "run"
+  | "summary";
 
 const identifier = z
   .string()
@@ -155,7 +169,7 @@ export async function saveConsolidationRecord(
   if (!result.rowCount && compact) {
     // A Workflow retry may meet a full judgment saved before this deployment.
     // Accept identical compact diagnostics without rewriting that legacy row.
-    const previous = await readConsolidationRecord(ownerId, runId, key);
+    const previous = await readRecord(ownerId, runId, key);
     if (
       previous &&
       isDeepStrictEqual(
@@ -173,7 +187,15 @@ export async function saveConsolidationRecord(
     );
 }
 
-export async function readConsolidationRecord<T = unknown>(
+export function readConsolidationRecord<T = unknown>(
+  ownerId: string,
+  runId: string,
+  key: ReadableRecordKey,
+): Promise<T | null> {
+  return readRecord<T>(ownerId, runId, key);
+}
+
+async function readRecord<T = unknown>(
   ownerId: string,
   runId: string,
   key: string,
@@ -188,46 +210,62 @@ export async function readConsolidationRecord<T = unknown>(
   return result.rows[0]?.payload ?? null;
 }
 
-/** Project the immutable snapshot in Postgres, before its JSON crosses the wire.
- * Keep source order, full pages and existing unit IDs for identical model/cache inputs.
- */
-export async function readConsolidationTaskSnapshot(
+/** Preserve the first immutable copy, including its original timestamp, on replay. */
+export async function saveConsolidationSnapshot(
+  ownerId: string,
+  runId: string,
+  snapshot: Snapshot,
+): Promise<void> {
+  assertOwner(ownerId);
+  identifier.parse(runId);
+  await getPool().query(
+    `INSERT INTO brain_consolidation_records (owner_id,run_id,kind,record_key,payload)
+     VALUES ($1,$2,'record',$3,$4::jsonb)
+     ON CONFLICT (owner_id,run_id,kind,record_key) DO NOTHING`,
+    [ownerId, runId, recordKeys.snapshot(snapshot.id), serialized(snapshot)],
+  );
+}
+
+export async function readConsolidationSnapshotPages(
   ownerId: string,
   runId: string,
   snapshotId: string,
-  pageIds: string[],
+  pageIds: readonly string[],
+  includeReferences = false,
 ): Promise<Snapshot | null> {
   assertOwner(ownerId);
   identifier.parse(runId);
   const key = recordKeys.snapshot(snapshotId);
   identifier.parse(key);
-  const read = async (refs: string[] = []) => {
-    const result = await getPool().query<{ payload: Snapshot }>(
-      `WITH record AS (
-         SELECT payload FROM brain_consolidation_records
-         WHERE owner_id=$1 AND run_id=$2 AND kind='record' AND record_key=$3
-       ), selected_pages AS (
-         SELECT page,position FROM record,
-           jsonb_array_elements(payload->'pages') WITH ORDINALITY AS p(page,position)
-         WHERE page->>'id'=ANY($4::text[])
-           OR page->>'id'=ANY($5::text[]) OR page->>'slug'=ANY($5::text[])
-       )
-       SELECT jsonb_build_object(
-         'id',payload->'id','createdAt',payload->'createdAt',
-         'pages',COALESCE((SELECT jsonb_agg(page ORDER BY position) FROM selected_pages),'[]'::jsonb),
-         'units',COALESCE((SELECT jsonb_agg(unit ORDER BY position)
-           FROM jsonb_array_elements(payload->'units') WITH ORDINALITY AS u(unit,position)
-           WHERE unit->>'pageId' IN (SELECT page->>'id' FROM selected_pages)),'[]'::jsonb)
-       ) AS payload FROM record`,
-      [ownerId, runId, key, pageIds, refs],
-    );
-    return result.rows[0]?.payload ?? null;
-  };
-  const snapshot = await read();
-  if (!snapshot) return null;
-  // Conflict analysis can consult direct explicit sources, but never their sources.
-  const references = [...explicitReferences(snapshot.pages)];
-  return references.length ? read(references) : snapshot;
+  // Match the JS reference parser's ASCII word characters and strip trailing
+  // slashes. Only the requested pages contribute references, never their sources.
+  const result = await getPool().query<{ payload: Omit<Snapshot, "units"> }>(
+    `WITH record AS (
+       SELECT payload FROM brain_consolidation_records
+       WHERE owner_id=$1 AND run_id=$2 AND kind='record' AND record_key=$3
+     ), pages AS MATERIALIZED (
+       SELECT page,position FROM record,
+         jsonb_array_elements(payload->'pages') WITH ORDINALITY AS p(page,position)
+     ), refs AS (
+       SELECT link->>'targetId' AS ref
+       FROM pages, jsonb_array_elements(page->'links') AS links(link)
+       WHERE $5::boolean AND page->>'id'=ANY($4::text[])
+         AND link->>'type' IN ('references','decided_in')
+       UNION
+       SELECT rtrim(match[1], '/') AS ref
+       FROM pages, regexp_matches(page->>'markdown' COLLATE "C", '/pages/([a-zA-Z0-9_/-]+)', 'g') AS matches(match)
+       WHERE $5::boolean AND page->>'id'=ANY($4::text[])
+     )
+     SELECT jsonb_build_object(
+       'id',payload->'id','createdAt',payload->'createdAt',
+       'pages',COALESCE((SELECT jsonb_agg(page ORDER BY position) FROM pages
+         WHERE page->>'id'=ANY($4::text[]) OR page->>'id' IN (SELECT ref FROM refs)
+           OR page->>'slug' IN (SELECT ref FROM refs)),'[]'::jsonb)
+     ) AS payload FROM record`,
+    [ownerId, runId, key, pageIds, includeReferences],
+  );
+  const snapshot = result.rows[0]?.payload;
+  return snapshot ? hydrateSnapshot(snapshot) : null;
 }
 
 export async function beginConsolidationRun(
@@ -237,37 +275,104 @@ export async function beginConsolidationRun(
   await saveConsolidationRecord(ownerId, runId, "run", { status: "started" });
 }
 
-/** Reuse is safe only when the caller's key binds all input and policy versions. */
-export async function findConsolidationRecord<T = unknown>(
+// Keep omitted fields absent and explicit JSON nulls intact, including on legacy rows.
+const pickPayload = `(SELECT COALESCE(jsonb_object_agg(field, payload->field), '{}'::jsonb)
+    FROM unnest($3::text[]) AS fields(field) WHERE payload ? field)`;
+
+const evaluationFields = [
+  "answers",
+  "model",
+  "inputTokens",
+  "outputTokens",
+] as const satisfies readonly (keyof Evaluation)[];
+const splitFields = [
+  ...evaluationFields,
+  "providerMetadata",
+] as const satisfies readonly (keyof Evaluation)[];
+
+export async function findConsolidationEvaluation(
   ownerId: string,
-  key: string,
-): Promise<T | null> {
+  key: ReturnType<typeof recordKeys.evaluation>,
+  includeSplitMetadata: boolean,
+  runId?: string,
+): Promise<Pick<Evaluation, (typeof splitFields)[number]> | null> {
   assertOwner(ownerId);
   identifier.parse(key);
-  const result = await getPool().query<{ payload: T }>(
-    `SELECT payload FROM brain_consolidation_records WHERE owner_id=$1 AND kind='record' AND record_key=$2
+  if (runId !== undefined) identifier.parse(runId);
+  const result = await getPool().query<{
+    payload: Pick<Evaluation, (typeof splitFields)[number]>;
+  }>(
+    `SELECT ${pickPayload} AS payload FROM brain_consolidation_records
+     WHERE owner_id=$1 AND kind='record' AND record_key=$2
+       AND ($4::text IS NULL OR run_id=$4)
      ORDER BY created_at DESC,run_id DESC LIMIT 1`,
-    [ownerId, key],
+    [
+      ownerId,
+      key,
+      includeSplitMetadata ? splitFields : evaluationFields,
+      runId ?? null,
+    ],
   );
   return result.rows[0]?.payload ?? null;
 }
 
-/** One owner-scoped read for scan/planning caches; heavy audit fields can stay in storage. */
-export async function findConsolidationRecords<T = unknown>(
+const analysisFields = [
+  "taskId",
+  "status",
+  "findings",
+  "dependencies",
+  "capacity",
+] as const satisfies readonly (keyof AnalysisResult)[];
+const decisionFields = [
+  "status",
+  "reason",
+  "capacityVersion",
+  "repairVersion",
+  "evidenceFingerprints",
+] as const satisfies readonly (keyof DecisionRecord)[];
+
+type CacheRecords = {
+  analysis: Pick<AnalysisResult, (typeof analysisFields)[number]>;
+  decision: Pick<DecisionRecord, (typeof decisionFields)[number]>;
+};
+
+/** Owner-wide cache reuse reads only the fields used by the scan and planner. */
+export async function findConsolidationRecords<K extends keyof CacheRecords>(
   ownerId: string,
-  keys: string[],
-  omittedFields: string[] = [],
-): Promise<Map<string, T>> {
+  kind: K,
+  keys: readonly `${NoInfer<K>}:${string}`[],
+): Promise<Map<string, CacheRecords[K]>> {
   assertOwner(ownerId);
   if (!keys.length) return new Map();
   for (const key of keys) identifier.parse(key);
-  const result = await getPool().query<{ record_key: string; payload: T }>(
-    `SELECT DISTINCT ON (record_key) record_key,payload-$3::text[] AS payload
-     FROM brain_consolidation_records WHERE owner_id=$1 AND kind='record' AND record_key=ANY($2::text[])
-     ORDER BY record_key,created_at DESC,run_id DESC`,
-    [ownerId, [...new Set(keys)], omittedFields],
+  const fields = kind === "analysis" ? analysisFields : decisionFields;
+  const result = await getPool().query<{
+    record_key: string;
+    payload: CacheRecords[K];
+  }>(
+    `SELECT record_key,${pickPayload} AS payload FROM (
+       SELECT DISTINCT ON (record_key) record_key,payload
+       FROM brain_consolidation_records WHERE owner_id=$1 AND kind='record' AND record_key=ANY($2::text[])
+       ORDER BY record_key,created_at DESC,run_id DESC
+     ) AS latest`,
+    [ownerId, [...new Set(keys)], fields],
   );
   return new Map(result.rows.map((row) => [row.record_key, row.payload]));
+}
+
+export async function findExistingConsolidationRecords(
+  ownerId: string,
+  keys: string[],
+): Promise<Set<string>> {
+  assertOwner(ownerId);
+  if (!keys.length) return new Set();
+  for (const key of keys) identifier.parse(key);
+  const { rows } = await getPool().query<{ record_key: string }>(
+    `SELECT DISTINCT record_key FROM brain_consolidation_records
+     WHERE owner_id=$1 AND kind='record' AND record_key=ANY($2::text[])`,
+    [ownerId, keys],
+  );
+  return new Set(rows.map((row) => row.record_key));
 }
 
 export async function finishConsolidationRun(

@@ -60,14 +60,14 @@ test(
         outputTokens: 2,
       };
       const evaluationKey = evaluationCacheKey(request);
-      const analysisKey = `analysis:${task.id}`;
+      const analysisKey = `analysis:${task.id}` as const;
       const analysis = {
         taskId: task.id,
         status: "complete",
         findings: [],
         judgments: [{ ...request, ...evaluation }],
       };
-      for (const key of [analysisKey, "verification:compact"]) {
+      for (const key of [analysisKey, "verification:compact"] as const) {
         await saveConsolidationRecord(owner, "kept", key, analysis);
         const stored = await readConsolidationRecord<{ judgments: unknown[] }>(
           owner,
@@ -120,7 +120,7 @@ test(
         "evaluation:",
         "decision:",
         "task-keeper:",
-      ]) {
+      ] as const) {
         for (const days of [59, 61])
           await pool.query(
             `INSERT INTO brain_consolidation_records VALUES ($1,'age-test','record',$2,'{}',now()-$3::interval)`,
@@ -182,7 +182,7 @@ test(
         "evaluation:",
         "decision:",
         "task-keeper:",
-      ]) {
+      ] as const) {
         assert.ok(
           await readConsolidationRecord(owner, "age-test", `${prefix}59`),
         );
@@ -222,7 +222,12 @@ test(
         await evaluatePersisted(owner, "tonight", request, async () => {
           throw new Error("No paid JEV calls allowed");
         }),
-        evaluation,
+        {
+          answers: evaluation.answers,
+          model: evaluation.model,
+          inputTokens: evaluation.inputTokens,
+          outputTokens: evaluation.outputTokens,
+        },
       );
       assert.equal(provider.mock.callCount(), 0);
       // Once the analysis expires, its older evaluation may be pruned too.
@@ -270,11 +275,15 @@ test(
         null,
       );
       assert.ok(await readConsolidationRecord(owner, "tie-z", "analysis:tie"));
-      for (const key of ["snapshot:", "verification:", "run"])
-        assert.equal(
-          await readConsolidationRecord(owner, "old-run", key),
-          null,
-        );
+      assert.deepEqual(
+        (
+          await pool.query(
+            "SELECT record_key FROM brain_consolidation_records WHERE owner_id=$1 AND run_id='old-run'",
+            [owner],
+          )
+        ).rows,
+        [],
+      );
       // Replay the same Workflow invocation, including completed batch steps.
       const replay = await runPhase(
         owner,

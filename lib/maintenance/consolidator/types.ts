@@ -196,7 +196,7 @@ export type Scan = {
   remaining: number;
 };
 export type RunnerSteps = {
-  snapshot(): Promise<Snapshot>;
+  snapshot(): Promise<Pick<Snapshot, "id">>;
   scan(snapshotId: string, taskBudget: number): Promise<Scan>;
   analyze(
     snapshotId: string,
