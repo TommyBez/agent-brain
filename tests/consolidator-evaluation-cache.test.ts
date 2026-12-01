@@ -24,16 +24,36 @@ test("a later split failure preserves successful evaluations for a subsequent ru
   // No connection is opened: this test exercises the persisted evaluator with
   // an in-memory substitute only for the database transport.
   const saved = new Map<string, unknown>();
-  t.mock.method(pool, "query", async (sql: string, values: string[]) => {
-    const [owner, keyOrRun, key, payload] = values;
-    if (sql.startsWith("INSERT INTO brain_consolidation_records")) {
-      saved.set(`${owner}:${key}`, JSON.parse(payload));
-      return { rows: [{ record_key: key }], rowCount: 1 };
-    }
-    assert.match(sql, /^SELECT payload FROM brain_consolidation_records/);
-    const value = saved.get(`${owner}:${keyOrRun}`);
-    return { rows: value ? [{ payload: value }] : [], rowCount: value ? 1 : 0 };
-  });
+  t.mock.method(
+    pool,
+    "query",
+    async (
+      sql: string,
+      values: [string, string, string | string[], string],
+    ) => {
+      const [owner, keyOrRun, key, payload] = values;
+      if (sql.startsWith("INSERT INTO brain_consolidation_records")) {
+        saved.set(`${owner}:${key}`, JSON.parse(payload));
+        return { rows: [{ record_key: key }], rowCount: 1 };
+      }
+      assert.match(sql, /SELECT .*COALESCE\(jsonb_object_agg/);
+      assert.ok(Array.isArray(key));
+      const value = saved.get(`${owner}:${keyOrRun}`) as
+        | Record<string, unknown>
+        | undefined;
+      const projected =
+        value &&
+        Object.fromEntries(
+          key
+            .filter((field) => Object.hasOwn(value, field))
+            .map((field) => [field, value[field]]),
+        );
+      return {
+        rows: projected ? [{ payload: projected }] : [],
+        rowCount: projected ? 1 : 0,
+      };
+    },
+  );
   t.mock.method(console, "error", () => {});
   const question = {
     type: "boolean" as const,
@@ -60,6 +80,7 @@ test("a later split failure preserves successful evaluations for a subsequent ru
       model: JEV_MODEL,
       answers: { [ids[0]]: { type: "boolean", probability: 0.9 } },
       usage: { inputTokens: 10, outputTokens: 1 },
+      providerMetadata: { trace: ids[0] },
     } as T;
   };
   await assert.rejects(evaluatePersisted("owner", "run-1", request, send));
@@ -72,9 +93,13 @@ test("a later split failure preserves successful evaluations for a subsequent ru
   assert.deepEqual(Object.keys(result.answers), ["a", "b"]);
   assert.equal(result.inputTokens, 20);
   calls.length = 0;
+  const { providerMetadata, ...verdict } = result;
+  assert.deepEqual(providerMetadata, {
+    batches: [{ trace: "a" }, { trace: "b" }],
+  });
   assert.deepEqual(
     await evaluatePersisted("owner", "run-3", request, send),
-    result,
+    verdict,
   );
   assert.deepEqual(calls, []);
 });

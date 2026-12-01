@@ -3,6 +3,7 @@ import test from "node:test";
 import { readConsolidationPages } from "../lib/brain/consolidation";
 import * as brain from "../lib/brain/service";
 import { BrainError } from "../lib/brain/types";
+import { compactRecord } from "../lib/maintenance/consolidator/compact-record";
 import { buildSnapshot } from "../lib/maintenance/consolidator/snapshot";
 import {
   draftConsolidation,
@@ -10,8 +11,8 @@ import {
 } from "../lib/maintenance/consolidator/steps";
 import {
   beginConsolidationRun,
-  findConsolidationRecord,
   findConsolidationRecords,
+  findExistingConsolidationRecords,
   finishConsolidationRun,
   readConsolidationRecord,
   saveConsolidationRecord,
@@ -153,52 +154,57 @@ test(
             status: "complete",
             findings: ["older"],
             judgments: [{ state: "Full original evidence" }],
+            additionalDiagnostics: "Future audit field",
           };
           const newer = { ...older, findings: ["newer"] };
           await saveConsolidationRecord(
             owner,
             "batch-a",
-            "cached-analysis",
+            "analysis:cached",
             older,
           );
           await saveConsolidationRecord(
             owner,
             "batch-b",
-            "cached-analysis",
+            "analysis:cached",
             newer,
           );
           await saveConsolidationRecord(
             owner,
             "batch-a",
-            "other-analysis",
+            "analysis:other",
             older,
           );
           await saveConsolidationRecord(
             otherOwner,
             "batch-z",
-            "cached-analysis",
+            "analysis:cached",
             { ...older, findings: ["private"] },
           );
-          const cached = await findConsolidationRecords(
-            owner,
-            ["cached-analysis", "other-analysis", "missing", "cached-analysis"],
-            ["judgments"],
-          );
+          const cached = await findConsolidationRecords(owner, "analysis", [
+            "analysis:cached",
+            "analysis:other",
+            "analysis:missing",
+            "analysis:cached",
+          ]);
           assert.equal(cached.size, 2);
-          assert.deepEqual(cached.get("cached-analysis"), {
+          assert.deepEqual(cached.get("analysis:cached"), {
             status: "complete",
             findings: ["newer"],
           });
-          assert.deepEqual(cached.get("other-analysis"), {
+          assert.deepEqual(cached.get("analysis:other"), {
             status: "complete",
             findings: ["older"],
           });
           assert.deepEqual(
-            await readConsolidationRecord(owner, "batch-b", "cached-analysis"),
-            newer,
+            await readConsolidationRecord(owner, "batch-b", "analysis:cached"),
+            JSON.parse(JSON.stringify(compactRecord(newer))),
             "the complete audit record is retained in storage",
           );
-          assert.equal((await findConsolidationRecords(owner, [])).size, 0);
+          assert.equal(
+            (await findConsolidationRecords(owner, "analysis", [])).size,
+            0,
+          );
         },
       );
       await t.test(
@@ -214,33 +220,43 @@ test(
           await saveConsolidationRecord(
             owner,
             "audit-run",
-            "snapshot",
+            "draft:audit",
             snapshot,
           );
           await saveConsolidationRecord(
             owner,
             "audit-run",
-            "snapshot",
+            "draft:audit",
             snapshot,
           );
           assert.deepEqual(
-            await readConsolidationRecord(owner, "audit-run", "snapshot"),
+            await readConsolidationRecord(owner, "audit-run", "draft:audit"),
             snapshot,
           );
           assert.equal(
-            await readConsolidationRecord(otherOwner, "audit-run", "snapshot"),
+            await readConsolidationRecord(
+              otherOwner,
+              "audit-run",
+              "draft:audit",
+            ),
             null,
           );
           assert.deepEqual(
-            await findConsolidationRecord(owner, "snapshot"),
-            snapshot,
+            (
+              await findExistingConsolidationRecords(owner, ["draft:audit"])
+            ).has("draft:audit"),
+            true,
           );
           assert.equal(
-            await findConsolidationRecord(otherOwner, "snapshot"),
-            null,
+            (
+              await findExistingConsolidationRecords(otherOwner, [
+                "draft:audit",
+              ])
+            ).has("draft:audit"),
+            false,
           );
           await assert.rejects(
-            saveConsolidationRecord(owner, "audit-run", "snapshot", []),
+            saveConsolidationRecord(owner, "audit-run", "draft:audit", []),
             (error) =>
               error instanceof BrainError && error.code === "RECORD_CONFLICT",
           );

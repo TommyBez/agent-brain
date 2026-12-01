@@ -8,6 +8,27 @@ import {
   type Snapshot,
 } from "./types";
 
+/** Unit IDs built by segmentPage start with the owning page ID. */
+export function planningPageIds(results: AnalysisResult[]): string[] {
+  return [
+    ...new Set(
+      results.flatMap(({ findings }) =>
+        findings
+          .filter(({ status }) => status === "supported")
+          .flatMap((finding) => [
+            ...finding.pageIds,
+            ...[...finding.unitIds, ...finding.evidenceUnitIds].map(
+              (id) => id.split(":", 1)[0],
+            ),
+            ...(finding.link
+              ? [finding.link.sourceId, finding.link.targetId]
+              : []),
+          ]),
+      ),
+    ),
+  ];
+}
+
 /** No speculative proposal may turn an uncertain semantic answer into a write. */
 export function planOperations(
   snapshot: Snapshot,

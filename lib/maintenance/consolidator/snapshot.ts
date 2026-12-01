@@ -12,6 +12,10 @@ export function pageEvidenceFingerprint(page: BrainPage): string {
   return fingerprint(evidencePage(page));
 }
 
+export function hydrateSnapshot(snapshot: Omit<Snapshot, "units">): Snapshot {
+  return { ...snapshot, units: snapshot.pages.flatMap(segmentPage) };
+}
+
 /** Exact, non-overlapping UTF-16 ranges; context never becomes editable source. */
 export function segmentPage(page: BrainPage): EvidenceUnit[] {
   const text = page.markdown;
@@ -130,7 +134,7 @@ export function buildSnapshot(pages: BrainPage[]): Snapshot {
         a.type.localeCompare(b.type) || a.sourceId.localeCompare(b.sourceId),
     );
   }
-  return {
+  return hydrateSnapshot({
     // Evidence identity excludes operational state and decision thresholds.
     // Tasks/plans carry POLICY.version separately; exact judgments remain reusable.
     id: fingerprint({
@@ -140,8 +144,7 @@ export function buildSnapshot(pages: BrainPage[]): Snapshot {
     }),
     createdAt: new Date().toISOString(),
     pages: ordered,
-    units: ordered.flatMap(segmentPage),
-  };
+  });
 }
 
 /** A task always owns one complete page or one unordered pair, never windows. */

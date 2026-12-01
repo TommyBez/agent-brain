@@ -3,10 +3,20 @@ import { JEV_MODEL } from "./jev";
 import { recordKeys } from "./keys";
 import type { Evaluation, Judgment } from "./types";
 
-export type CompactJudgment = Pick<
+/** A cached evaluation must carry every field used to save a judgment. */
+export const compactEvaluationFields = [
+  "answers",
+  "model",
+  "promptVersion",
+  "inputTokens",
+  "outputTokens",
+] as const satisfies readonly (keyof Evaluation)[];
+
+type CompactEvaluation = Pick<
   Evaluation,
-  "answers" | "model" | "promptVersion" | "inputTokens" | "outputTokens"
-> & { evaluationKey: string };
+  (typeof compactEvaluationFields)[number]
+>;
+export type CompactJudgment = CompactEvaluation & { evaluationKey: string };
 
 /** Drop repeated page text/prompts, including verification nested in decisions.
  * Keep exact request identity and typed answers (including all probabilities).
@@ -19,8 +29,9 @@ export function compactRecord(value: unknown): unknown {
       key,
       key === "judgments" && Array.isArray(entry)
         ? entry.map((judgment: Judgment | CompactJudgment) => {
-            const { answers, model, promptVersion, inputTokens, outputTokens } =
-              judgment;
+            const evaluation = Object.fromEntries(
+              compactEvaluationFields.map((field) => [field, judgment[field]]),
+            ) as CompactEvaluation;
             return {
               evaluationKey:
                 "evaluationKey" in judgment
@@ -34,11 +45,7 @@ export function compactRecord(value: unknown): unknown {
                         },
                       }),
                     ),
-              answers,
-              model,
-              promptVersion,
-              inputTokens,
-              outputTokens,
+              ...evaluation,
             } satisfies CompactJudgment;
           })
         : compactRecord(entry),

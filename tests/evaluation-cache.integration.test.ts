@@ -11,7 +11,7 @@ import {
 import { JEV_MODEL } from "../lib/maintenance/consolidator/jev";
 import { recordKeys } from "../lib/maintenance/consolidator/keys";
 import {
-  findConsolidationRecord,
+  findConsolidationEvaluation,
   saveConsolidationRecord,
 } from "../lib/maintenance/consolidator/store";
 import type {
@@ -162,7 +162,11 @@ test(
         );
         assert.equal(error.mock.callCount(), 0);
         assert.equal(
-          await findConsolidationRecord(owner, evaluationCacheKey(input)),
+          await findConsolidationEvaluation(
+            owner,
+            evaluationCacheKey(input),
+            false,
+          ),
           null,
         );
         error.mock.restore();

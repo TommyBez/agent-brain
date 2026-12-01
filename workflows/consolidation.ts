@@ -29,7 +29,7 @@ export async function consolidate(ownerId: string, runId: string) {
         draftConsolidation(ownerId, runId, snapshotId, plan, attempt, feedback),
       review: (snapshotId, plan, draft) =>
         reviewConsolidation(ownerId, runId, snapshotId, plan, draft),
-      queue: (taskIds) => queueConsolidation(ownerId, taskIds),
+      queue: (taskIds) => queueConsolidation(ownerId, taskIds, runId),
       apply: (changeSet) => applyConsolidation(ownerId, runId, changeSet),
       record: (key, value) => recordConsolidation(ownerId, runId, key, value),
     },

@@ -10,6 +10,15 @@ import type {
   Snapshot,
 } from "./types";
 
+type CachedDecision = Pick<
+  DecisionRecord,
+  | "status"
+  | "reason"
+  | "repairVersion"
+  | "capacityVersion"
+  | "evidenceFingerprints"
+>;
+
 export function canReuseAnalysis(
   snapshot: Snapshot,
   result:
@@ -31,7 +40,7 @@ export function canReuseAnalysis(
 
 export function canReuseDecision(
   snapshot: Snapshot,
-  decision: DecisionRecord | undefined,
+  decision: CachedDecision | undefined,
 ): boolean {
   return Boolean(
     decision &&
@@ -53,7 +62,7 @@ export function canReuseDecision(
 export function unreusedPlans(
   snapshot: Snapshot,
   plans: OperationPlan[],
-  decisions: ReadonlyMap<string, DecisionRecord>,
+  decisions: ReadonlyMap<string, CachedDecision>,
 ) {
   const remaining: OperationPlan[] = [];
   let capacityLimited = 0;
