@@ -45,21 +45,19 @@ export async function prepareConsolidationRetention(
            AND (r.created_at > now() - interval '14 days' OR l.run_id IS NOT NULL)
        ), legacy AS MATERIALIZED (
          SELECT coalesce(bool_or(legacy),false) AS protect_evaluations FROM dependencies
-       ), protected AS MATERIALIZED (
-         SELECT run_id,record_key FROM latest
-         UNION
-         SELECT r.run_id,r.record_key FROM brain_consolidation_records r
-         JOIN (SELECT DISTINCT key FROM dependencies WHERE key IS NOT NULL) d ON d.key=r.record_key
-         WHERE r.owner_id=$1 AND r.kind='record'
+       ), dependency_keys AS (
+         SELECT DISTINCT key FROM dependencies WHERE key IS NOT NULL
        ), candidates AS (
          SELECT r.run_id,r.record_key,r.created_at,
            (row_number() OVER (ORDER BY r.created_at,r.run_id,r.record_key)-1)/$3::int AS batch
          FROM brain_consolidation_records r
-         LEFT JOIN protected p ON p.run_id=r.run_id AND p.record_key=r.record_key
          CROSS JOIN legacy
          WHERE r.owner_id=$1 AND r.kind='record'
-           AND r.created_at <= now() - interval '14 days' AND p.run_id IS NULL
+           AND r.created_at <= now() - interval '14 days'
            AND (NOT legacy.protect_evaluations OR r.record_key NOT LIKE 'evaluation:%')
+           AND NOT EXISTS (SELECT 1 FROM latest l WHERE l.record_key=r.record_key AND l.run_id=r.run_id)
+           -- A dependency protects every version of its key across runs.
+           AND NOT EXISTS (SELECT 1 FROM dependency_keys d WHERE d.key=r.record_key)
        )
        INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload)
        SELECT $1,$2,'record','retention:batch:'||batch,
