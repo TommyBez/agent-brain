@@ -18,6 +18,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg18
+        env:
+          POSTGRES_DB: brain_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d brain_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,6 +56,13 @@ jobs:
 
       - name: Unit tests
         run: pnpm test
+
+      - name: Retention integration tests
+        env:
+          BRAIN_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/brain_test
+        run: |
+          DATABASE_URL_UNPOOLED="$BRAIN_TEST_DATABASE_URL" pnpm db:migrate
+          BRAIN_QUERY_EMBEDDINGS=false node --import tsx --test tests/consolidator-retention.integration.test.ts
 
       - name: Check database migrations
         run: pnpm db:check

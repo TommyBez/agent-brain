@@ -7,6 +7,10 @@ import {
 } from "../lib/maintenance/consolidator/evaluation-cache";
 import { JEV_MODEL } from "../lib/maintenance/consolidator/jev";
 import {
+  prepareConsolidationRetention,
+  pruneConsolidationBatch,
+} from "../lib/maintenance/consolidator/retention";
+import {
   buildSnapshot,
   createAnalysisTasks,
 } from "../lib/maintenance/consolidator/snapshot";
@@ -40,6 +44,63 @@ test(
       return result;
     };
     try {
+      await t.test(
+        "retention: exact age boundaries, all dependency versions and receipt exclusion",
+        async (boundary) => {
+          // Seed after BEGIN so the rows and prepare use the same PostgreSQL now().
+          boundary.mock.method(pool, "connect", async () => {
+            boundary.mock.restoreAll();
+            const client = await pool.connect();
+            boundary.mock.method(client, "query", async (statement: string) => {
+              boundary.mock.restoreAll();
+              assert.equal(statement, "BEGIN");
+              const result = await client.query(statement);
+              await client.query(
+                `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
+                 SELECT $1,run_id,kind,record_key,payload::jsonb,now()-age
+                 FROM (VALUES
+                   ('at-14','record','run','{}',interval '14 days'),
+                   ('inside-14','record','run','{}',interval '14 days' - interval '1 microsecond'),
+                   ('legacy-at-14','record','analysis:replaced','{"judgments":[{"state":{}}]}',interval '14 days'),
+                   ('replacement','record','analysis:replaced','{}',interval '3 days'),
+                   ('legacy-at-60','record','analysis:expired','{"judgments":[{"questions":{}}]}',interval '60 days'),
+                   ('legacy-at-60','receipt','analysis:expired','{"judgments":[{"questions":{}}]}',interval '61 days'),
+                   ('inside-60','record','analysis:kept','{"judgments":[{"evaluationKey":"evaluation:referenced"}]}',interval '60 days' - interval '1 microsecond'),
+                   ('evaluation-a','record','evaluation:referenced','{}',interval '70 days'),
+                   ('evaluation-b','record','evaluation:referenced','{}',interval '80 days'),
+                   ('evaluation-c','record','evaluation:referenced','{}',interval '90 days'),
+                   ('unreferenced','record','evaluation:unreferenced','{}',interval '70 days')
+                 ) AS fixture(run_id,kind,record_key,payload,age)`,
+                [otherOwner],
+              );
+              return result;
+            });
+            return client;
+          });
+
+          const runId = "retention-boundaries";
+          const plan = await prepareConsolidationRetention(otherOwner, runId);
+          assert.deepEqual(plan, { batches: 1, candidates: 4 });
+          assert.equal(await pruneConsolidationBatch(otherOwner, runId, 0), 4);
+          const { rows } = await pool.query<{ identity: string }>(
+            `SELECT run_id||'/'||kind AS identity FROM brain_consolidation_records
+             WHERE owner_id=$1 AND run_id<>$2 ORDER BY run_id,kind`,
+            [otherOwner, runId],
+          );
+          assert.deepEqual(
+            rows.map(({ identity }) => identity),
+            [
+              "evaluation-a/record",
+              "evaluation-b/record",
+              "evaluation-c/record",
+              "inside-14/record",
+              "inside-60/record",
+              "legacy-at-60/receipt",
+              "replacement/record",
+            ],
+          );
+        },
+      );
       const page = await create();
       const snapshot = buildSnapshot([page]);
       const [task] = createAnalysisTasks(snapshot);
