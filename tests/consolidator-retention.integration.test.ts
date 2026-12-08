@@ -23,6 +23,39 @@ import { operationsStatus } from "../lib/operations";
 import { runPhase } from "../workflows/nightly";
 import { storeFixture } from "./helpers/consolidator-store";
 
+// Candidate selection before the JSONB reads were gated. Keep this independent
+// of the prepare query so it can serve as the differential oracle.
+const previousCandidates = `
+  WITH latest AS MATERIALIZED (
+    SELECT DISTINCT ON (record_key) run_id,record_key
+    FROM brain_consolidation_records
+    WHERE owner_id=$1 AND kind='record'
+      AND record_key ~ '^(analysis:|evaluation:|decision:|task-keeper:)'
+      AND created_at > now() - interval '60 days'
+    ORDER BY record_key,created_at DESC,run_id DESC
+  ), dependencies AS MATERIALIZED (
+    SELECT j->>'evaluationKey' AS key, j ? 'state' OR j ? 'questions' AS legacy
+    FROM brain_consolidation_records r
+    LEFT JOIN latest l ON l.run_id=r.run_id AND l.record_key=r.record_key
+    CROSS JOIN LATERAL jsonb_array_elements(coalesce(r.payload->'judgments','[]'::jsonb)) j
+    WHERE r.owner_id=$1 AND r.kind='record' AND r.record_key LIKE 'analysis:%'
+      AND (r.created_at > now() - interval '14 days' OR l.run_id IS NOT NULL)
+  ), legacy AS MATERIALIZED (
+    SELECT coalesce(bool_or(legacy),false) AS protect_evaluations FROM dependencies
+  ), dependency_keys AS (
+    SELECT DISTINCT key FROM dependencies WHERE key IS NOT NULL
+  )
+  SELECT r.run_id,r.record_key,r.created_at::text,
+    ((row_number() OVER (ORDER BY r.created_at,r.run_id,r.record_key)-1)/500)::int AS batch
+  FROM brain_consolidation_records r
+  CROSS JOIN legacy
+  WHERE r.owner_id=$1 AND r.kind='record'
+    AND r.created_at <= now() - interval '14 days'
+    AND (NOT legacy.protect_evaluations OR r.record_key NOT LIKE 'evaluation:%')
+    AND NOT EXISTS (SELECT 1 FROM latest l WHERE l.record_key=r.record_key AND l.run_id=r.run_id)
+    AND NOT EXISTS (SELECT 1 FROM dependency_keys d WHERE d.key=r.record_key)
+  ORDER BY r.created_at,r.run_id,r.record_key`;
+
 test(
   "retention: bounded owner-only pruning, compact diagnostics and stable-page reuse",
   {
@@ -44,6 +77,108 @@ test(
       return result;
     };
     try {
+      await t.test(
+        "retention: matches the previous prepare at a fixed clock",
+        async (differential) => {
+          for (const [name, hasCandidates, hasLegacy, count] of [
+            ["no evaluation candidates", false, false, 500],
+            ["legacy protects evaluation candidates", true, true, 500],
+            [
+              "compact judgments protect only referenced evaluations",
+              true,
+              false,
+              501,
+            ],
+          ] as const) {
+            await differential.test(name, async (scenario) => {
+              const judgments = [
+                { evaluationKey: "evaluation:referenced" },
+                ...(hasLegacy ? [{ questions: {} }] : []),
+              ];
+              let expected: unknown[] = [];
+              // Fixtures, oracle and real prepare share now() from the same BEGIN.
+              scenario.mock.method(pool, "connect", async () => {
+                scenario.mock.restoreAll();
+                const client = await pool.connect();
+                scenario.mock.method(
+                  client,
+                  "query",
+                  async (statement: string) => {
+                    scenario.mock.restoreAll();
+                    assert.equal(statement, "BEGIN");
+                    const result = await client.query(statement);
+                    await client.query(
+                      `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
+                   SELECT $1,'old-'||n,'record','run','{}',now()-interval '15 days'
+                   FROM generate_series(1,500) n
+                   UNION ALL
+                   SELECT $1,run_id,'record',record_key,payload,now()-age
+                   FROM (VALUES
+                     ('analysis','analysis:kept',$2::jsonb,interval '20 days'),
+                     ('latest','evaluation:referenced','{}'::jsonb,interval '40 days'),
+                     ('referenced-a','evaluation:referenced','{}'::jsonb,interval '70 days'),
+                     ('referenced-b','evaluation:referenced','{}'::jsonb,interval '80 days'),
+                     ('unreferenced','evaluation:unreferenced','{}'::jsonb,interval '70 days')
+                   ) AS fixture(run_id,record_key,payload,age)
+                   WHERE $3::boolean OR age < interval '60 days'`,
+                      [owner, JSON.stringify({ judgments }), hasCandidates],
+                    );
+                    expected = (await client.query(previousCandidates, [owner]))
+                      .rows;
+                    return result;
+                  },
+                );
+                return client;
+              });
+              try {
+                const runId = "retention-differential";
+                const plan = await prepareConsolidationRetention(owner, runId);
+                const { rows } = await pool.query(
+                  `SELECT r.run_id,r.record_key,r.created_at::text,split_part(b.record_key,':',3)::int AS batch
+                 FROM brain_consolidation_records b
+                 CROSS JOIN LATERAL jsonb_to_recordset(b.payload->'rows')
+                   AS r(run_id text,record_key text,created_at timestamptz)
+                 WHERE b.owner_id=$1 AND b.run_id=$2 AND b.kind='record' AND b.record_key LIKE 'retention:batch:%'
+                 ORDER BY r.created_at,r.run_id,r.record_key`,
+                  [owner, runId],
+                );
+                assert.equal(expected.length, count);
+                assert.deepEqual(rows, expected);
+                assert.deepEqual(plan, {
+                  batches: Math.ceil(count / 500),
+                  candidates: count,
+                });
+                const readPlan = async () =>
+                  (
+                    await pool.query(
+                      `SELECT payload FROM brain_consolidation_records
+                 WHERE owner_id=$1 AND run_id=$2 AND kind='record' AND record_key='retention:plan'`,
+                      [owner, runId],
+                    )
+                  ).rows[0].payload;
+                const stored = await readPlan();
+                assert.ok(
+                  Number.isInteger(stored.prepareMs) && stored.prepareMs >= 0,
+                );
+                assert.deepEqual(stored, {
+                  ...plan,
+                  prepareMs: stored.prepareMs,
+                });
+                assert.deepEqual(
+                  await prepareConsolidationRetention(owner, runId),
+                  plan,
+                );
+                assert.deepEqual(await readPlan(), stored);
+              } finally {
+                await pool.query(
+                  "DELETE FROM brain_consolidation_records WHERE owner_id=$1",
+                  [owner],
+                );
+              }
+            });
+          }
+        },
+      );
       await t.test(
         "retention: exact age boundaries, all dependency versions and receipt exclusion",
         async (boundary) => {
@@ -366,7 +501,9 @@ test(
       // read the same Operations backend used by the existing error display.
       const log = t.mock.method(console, "error", () => {});
       await pool.query(
-        `INSERT INTO brain_consolidation_records VALUES ($1,'bad-legacy','record','analysis:bad-shape','{"judgments":{}}',now())`,
+        `INSERT INTO brain_consolidation_records VALUES
+         ($1,'bad-legacy','record','analysis:bad-shape','{"judgments":{}}',now()),
+         ($1,'bad-legacy','record','evaluation:bad-shape','{}',now()-interval '61 days')`,
         [owner],
       );
       const failure = await runPhase(
