@@ -8,7 +8,6 @@ import {
 import { JEV_MODEL } from "../lib/maintenance/consolidator/jev";
 import {
   prepareConsolidationRetention,
-  prepareConsolidationRetentionPage,
   pruneConsolidationBatch,
 } from "../lib/maintenance/consolidator/retention";
 import {
@@ -93,7 +92,7 @@ test(
     };
     try {
       await t.test(
-        "retention: matches main across pages and retries at a fixed clock",
+        "retention: matches main across pages at a fixed clock",
         async (differential) => {
           type Candidate = {
             run_id: string;
@@ -123,6 +122,7 @@ test(
                 ...(hasLegacy ? [{ questions: {} }] : []),
               ];
               let expected: Candidate[] = [];
+              let fixtureRows = 0;
               // Fixtures, oracle and real prepare share now() from the same BEGIN.
               scenario.mock.method(pool, "connect", async () => {
                 scenario.mock.restoreAll();
@@ -134,10 +134,14 @@ test(
                     scenario.mock.restoreAll();
                     assert.equal(statement, "BEGIN");
                     const result = await client.query(statement);
-                    await client.query(
+                    const inserted = await client.query(
                       `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
-                   SELECT $1,'old-'||n,'record','run','{}',now()-interval '15 days'
+                   SELECT $1,'old-'||n,'record','run','{}'::jsonb,now()-interval '15 days'
                    FROM generate_series(1,1498) n
+                   UNION ALL
+                   SELECT $1,'m-retained-'||n,'record','analysis:recent-'||n,'{}',now()-interval '1 day'
+                   FROM generate_series(1,1000) n
+                   WHERE $3::boolean
                    UNION ALL
                    SELECT $1,run_id,'record',record_key,payload,now()-age
                    FROM (VALUES
@@ -168,6 +172,7 @@ test(
                         otherOwner,
                       ],
                     );
+                    fixtureRows = inserted.rowCount ?? 0;
                     expected = (
                       await client.query<Candidate>(mainCandidates, [owner])
                     ).rows;
@@ -178,72 +183,7 @@ test(
               });
               try {
                 const runId = "retention-differential";
-                let plan = await prepareConsolidationRetentionPage(
-                  owner,
-                  runId,
-                  0,
-                );
-                assert.equal(plan, null);
-                const readCheckpoint = async () =>
-                  (
-                    await pool.query(
-                      `SELECT payload FROM brain_consolidation_records
-                     WHERE owner_id=$1 AND run_id=$2 AND kind='record' AND record_key='retention:prepare'`,
-                      [owner, runId],
-                    )
-                  ).rows[0].payload;
-                const first = await readCheckpoint();
-                assert.equal(first.phase, "source");
-                assert.equal(first.step, 1);
-                for (let step = 1; !plan; step++) {
-                  const before = await readCheckpoint();
-                  if (
-                    step === 1 ||
-                    (before.phase === "dependencies" && before.workDone === 1)
-                  ) {
-                    // Fail after page writes, just before COMMIT. The checkpoint
-                    // and its writes must roll back together.
-                    scenario.mock.method(pool, "connect", async () => {
-                      scenario.mock.restoreAll();
-                      const client = await pool.connect();
-                      const query = client.query.bind(client);
-                      scenario.mock.method(
-                        client,
-                        "query",
-                        async (statement: string, values?: unknown[]) => {
-                          if (statement !== "COMMIT")
-                            return query(statement, values);
-                          scenario.mock.restoreAll();
-                          throw new Error("synthetic pre-commit interruption");
-                        },
-                      );
-                      return client;
-                    });
-                    await assert.rejects(
-                      prepareConsolidationRetentionPage(owner, runId, step),
-                      /pre-commit interruption/,
-                    );
-                    assert.deepEqual(await readCheckpoint(), before);
-                  }
-                  plan = await prepareConsolidationRetentionPage(
-                    owner,
-                    runId,
-                    step,
-                  );
-                  if (!plan) {
-                    const committed = await readCheckpoint();
-                    // A retry after COMMIT must also leave every page in place.
-                    assert.equal(
-                      await prepareConsolidationRetentionPage(
-                        owner,
-                        runId,
-                        step,
-                      ),
-                      null,
-                    );
-                    assert.deepEqual(await readCheckpoint(), committed);
-                  }
-                }
+                const plan = await prepareConsolidationRetention(owner, runId);
                 const { rows } = await pool.query<Candidate>(
                   `SELECT r.run_id,r.record_key,r.created_at::text,split_part(b.record_key,':',3)::int AS batch
                  FROM brain_consolidation_records b
@@ -286,16 +226,26 @@ test(
                   plan,
                 );
                 assert.deepEqual(await readPlan(), stored);
-                const staged = await pool.query(
-                  `SELECT 1 FROM brain_consolidation_records WHERE owner_id=$1
-                   AND (run_id LIKE $2 OR run_id LIKE $3 OR record_key='retention:prepare')`,
+                const writes = await pool.query<{ record_key: string }>(
+                  `SELECT record_key FROM brain_consolidation_records WHERE owner_id=$1 AND run_id=$2
+                   ORDER BY record_key`,
+                  [owner, runId],
+                );
+                assert.deepEqual(
+                  writes.rows.map(({ record_key }) => record_key),
                   [
-                    owner,
-                    `${first.stagingId}:%`,
-                    `retention:${first.stagingId}:%`,
+                    ...Array.from(
+                      { length: plan.batches },
+                      (_, batch) => `retention:batch:${batch}`,
+                    ),
+                    "retention:plan",
                   ],
                 );
-                assert.equal(staged.rowCount, 0);
+                const all = await pool.query(
+                  `SELECT 1 FROM brain_consolidation_records WHERE owner_id IN ($1,$2)`,
+                  [owner, otherOwner],
+                );
+                assert.equal(all.rowCount, fixtureRows + plan.batches + 1);
                 const readSource = async () =>
                   (
                     await pool.query<Omit<Candidate, "batch">>(
@@ -339,6 +289,112 @@ test(
         },
       );
       await t.test(
+        "retention: rollback discards the plan and retry scans from the start",
+        async (retry) => {
+          const runId = "retention-retry";
+          try {
+            await pool.query(
+              `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
+             SELECT $1,'ordinary-'||n,'record','run','{}'::jsonb,now()-interval '15 days'
+             FROM generate_series(1,1001) n
+             UNION ALL
+             SELECT $1,'analysis','record','analysis:retry','{"judgments":[{"evaluationKey":"evaluation:keep"}]}',now()
+             UNION ALL
+             SELECT $1,'evaluation','record','evaluation:keep','{}',now()-interval '70 days'`,
+              [owner],
+            );
+            const expected = await pool.query<{
+              run_id: string;
+              record_key: string;
+              created_at: string;
+              batch: number;
+            }>(mainCandidates, [owner]);
+            const output = async (db: Pick<typeof pool, "query">) =>
+              (
+                await db.query(
+                  `SELECT r.run_id,r.record_key,r.created_at::text,split_part(b.record_key,':',3)::int AS batch
+               FROM brain_consolidation_records b
+               CROSS JOIN LATERAL jsonb_to_recordset(b.payload->'rows')
+                 AS r(run_id text,record_key text,created_at timestamptz)
+               WHERE b.owner_id=$1 AND b.run_id=$2 AND b.record_key LIKE 'retention:batch:%'
+               ORDER BY batch,r.created_at,r.run_id,r.record_key`,
+                  [owner, runId],
+                )
+              ).rows;
+            const invoke = async (interrupt: boolean) => {
+              const cursors: unknown[] = [];
+              let statements = 0;
+              let slowestStatementMs = 0;
+              retry.mock.method(pool, "connect", async () => {
+                retry.mock.restoreAll();
+                const client = await pool.connect();
+                const query = client.query.bind(client);
+                retry.mock.method(
+                  client,
+                  "query",
+                  async (statement: string, values?: unknown[]) => {
+                    if (statement.includes("WITH page AS MATERIALIZED")) {
+                      cursors.push(values?.[1]);
+                    }
+                    if (statement === "COMMIT") {
+                      retry.mock.restoreAll();
+                      if (interrupt) {
+                        assert.deepEqual(await output(client), expected.rows);
+                        throw new Error("synthetic pre-commit interruption");
+                      }
+                    }
+                    const started = performance.now();
+                    const result = await query(statement, values);
+                    statements++;
+                    slowestStatementMs = Math.max(
+                      slowestStatementMs,
+                      performance.now() - started,
+                    );
+                    return result;
+                  },
+                );
+                return client;
+              });
+              if (interrupt) {
+                await assert.rejects(
+                  prepareConsolidationRetention(owner, runId),
+                  /pre-commit interruption/,
+                );
+              } else {
+                assert.deepEqual(
+                  await prepareConsolidationRetention(owner, runId),
+                  { batches: 3, candidates: 1001 },
+                );
+                retry.diagnostic(
+                  JSON.stringify({
+                    statements,
+                    slowestStatementMs,
+                    testProcessPeakRssKiB: process.resourceUsage().maxRSS,
+                  }),
+                );
+              }
+              return cursors;
+            };
+            const initial = await invoke(true);
+            assert.equal(initial.length, 2);
+            assert.equal(initial[0], null);
+            const retained = await pool.query(
+              "SELECT count(*)::int AS n FROM brain_consolidation_records WHERE owner_id=$1",
+              [owner],
+            );
+            assert.equal(retained.rows[0].n, 1003);
+            assert.deepEqual(await output(pool), []);
+            assert.deepEqual(await invoke(false), initial);
+            assert.deepEqual(await output(pool), expected.rows);
+          } finally {
+            await pool.query(
+              "DELETE FROM brain_consolidation_records WHERE owner_id=$1",
+              [owner],
+            );
+          }
+        },
+      );
+      await t.test(
         "retention: malformed judgments with each gate state",
         async (malformed) => {
           for (const [name, payload, oracleFails] of [
@@ -372,6 +428,11 @@ test(
                     const current = prepareConsolidationRetention(owner, runId);
                     if (oracleFails && gateOpen) {
                       await assert.rejects(current, { code: "22023" });
+                      const untouched = await pool.query(
+                        "SELECT 1 FROM brain_consolidation_records WHERE owner_id=$1",
+                        [owner],
+                      );
+                      assert.equal(untouched.rowCount, 3);
                     } else {
                       assert.deepEqual(await current, {
                         batches: 1,

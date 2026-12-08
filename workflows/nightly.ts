@@ -87,7 +87,6 @@ export async function runPhase(
       error?: string;
     };
     try {
-      // Prepare advances one durable page at a time under the nightly owner lock.
       const plan = await prepareConsolidationRetention(ownerId, runId);
       for (let batch = 0; batch < plan.batches; batch++) {
         deleted += await pruneConsolidationBatch(ownerId, runId, batch);
