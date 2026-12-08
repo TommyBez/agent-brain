@@ -80,8 +80,20 @@ test(
       await t.test(
         "retention: matches the previous prepare at a fixed clock",
         async (differential) => {
+          type Candidate = {
+            run_id: string;
+            record_key: string;
+            created_at: string;
+            batch: number;
+          };
           for (const [name, hasCandidates, hasLegacy, count] of [
             ["no evaluation candidates", false, false, 500],
+            [
+              "no evaluation candidates with a legacy judgment",
+              false,
+              true,
+              500,
+            ],
             ["legacy protects evaluation candidates", true, true, 500],
             [
               "compact judgments protect only referenced evaluations",
@@ -95,7 +107,7 @@ test(
                 { evaluationKey: "evaluation:referenced" },
                 ...(hasLegacy ? [{ questions: {} }] : []),
               ];
-              let expected: unknown[] = [];
+              let expected: Candidate[] = [];
               // Fixtures, oracle and real prepare share now() from the same BEGIN.
               scenario.mock.method(pool, "connect", async () => {
                 scenario.mock.restoreAll();
@@ -110,21 +122,37 @@ test(
                     await client.query(
                       `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
                    SELECT $1,'old-'||n,'record','run','{}',now()-interval '15 days'
-                   FROM generate_series(1,500) n
+                   FROM generate_series(1,498) n
                    UNION ALL
                    SELECT $1,run_id,'record',record_key,payload,now()-age
                    FROM (VALUES
+                     ('at-14','run','{}',interval '14 days'),
+                     ('inside-14','run','{}',interval '14 days' - interval '1 microsecond'),
+                     ('at-60','analysis:expired','{"judgments":[{"questions":{}}]}',interval '60 days'),
+                     ('inside-60','analysis:still-latest','{}',interval '60 days' - interval '1 microsecond'),
                      ('analysis','analysis:kept',$2::jsonb,interval '20 days'),
                      ('latest','evaluation:referenced','{}'::jsonb,interval '40 days'),
                      ('referenced-a','evaluation:referenced','{}'::jsonb,interval '70 days'),
                      ('referenced-b','evaluation:referenced','{}'::jsonb,interval '80 days'),
                      ('unreferenced','evaluation:unreferenced','{}'::jsonb,interval '70 days')
                    ) AS fixture(run_id,record_key,payload,age)
-                   WHERE $3::boolean OR age < interval '60 days'`,
-                      [owner, JSON.stringify({ judgments }), hasCandidates],
+                   WHERE $3::boolean OR record_key NOT LIKE 'evaluation:%' OR age < interval '60 days'
+                   UNION ALL
+                   SELECT $4,run_id,'record',record_key,payload::jsonb,now()-age
+                   FROM (VALUES
+                     ('foreign-analysis','analysis:kept','{"judgments":[{"state":{},"evaluationKey":"evaluation:unreferenced"}]}',interval '1 day'),
+                     ('foreign-evaluation','evaluation:foreign','{}',interval '70 days')
+                   ) AS foreign_fixture(run_id,record_key,payload,age)`,
+                      [
+                        owner,
+                        JSON.stringify({ judgments }),
+                        hasCandidates,
+                        otherOwner,
+                      ],
                     );
-                    expected = (await client.query(previousCandidates, [owner]))
-                      .rows;
+                    expected = (
+                      await client.query<Candidate>(previousCandidates, [owner])
+                    ).rows;
                     return result;
                   },
                 );
@@ -133,7 +161,7 @@ test(
               try {
                 const runId = "retention-differential";
                 const plan = await prepareConsolidationRetention(owner, runId);
-                const { rows } = await pool.query(
+                const { rows } = await pool.query<Candidate>(
                   `SELECT r.run_id,r.record_key,r.created_at::text,split_part(b.record_key,':',3)::int AS batch
                  FROM brain_consolidation_records b
                  CROSS JOIN LATERAL jsonb_to_recordset(b.payload->'rows')
@@ -144,6 +172,12 @@ test(
                 );
                 assert.equal(expected.length, count);
                 assert.deepEqual(rows, expected);
+                assert.deepEqual(
+                  rows
+                    .filter((row) => /^(at|inside)-/.test(row.run_id))
+                    .map((row) => row.run_id),
+                  ["at-60", "at-14"],
+                );
                 assert.deepEqual(plan, {
                   batches: Math.ceil(count / 500),
                   candidates: count,
@@ -171,11 +205,63 @@ test(
                 assert.deepEqual(await readPlan(), stored);
               } finally {
                 await pool.query(
-                  "DELETE FROM brain_consolidation_records WHERE owner_id=$1",
-                  [owner],
+                  "DELETE FROM brain_consolidation_records WHERE owner_id IN ($1,$2)",
+                  [owner, otherOwner],
                 );
               }
             });
+          }
+        },
+      );
+      await t.test(
+        "retention: malformed judgments with each gate state",
+        async (malformed) => {
+          for (const [name, payload, oracleFails] of [
+            ["JSON null", { judgments: null }, true],
+            ["object", { judgments: {} }, true],
+            ["missing field", {}, false],
+          ] as const) {
+            for (const gateOpen of [false, true]) {
+              await malformed.test(
+                `${name}, gate ${gateOpen ? "open" : "closed"}`,
+                async () => {
+                  const runId = "retention-malformed";
+                  try {
+                    await pool.query(
+                      `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
+                   SELECT $1,run_id,'record',record_key,payload,now()-age
+                   FROM (VALUES
+                     ('analysis','analysis:recent',$2::jsonb,interval '1 day'),
+                     ('ordinary','run','{}',interval '15 days'),
+                     ('evaluation','evaluation:old','{}',interval '70 days')
+                   ) AS fixture(run_id,record_key,payload,age)
+                   WHERE $3::boolean OR run_id <> 'evaluation'`,
+                      [owner, JSON.stringify(payload), gateOpen],
+                    );
+                    const candidates = gateOpen ? 2 : 1;
+                    const previous = pool.query(previousCandidates, [owner]);
+                    if (oracleFails)
+                      await assert.rejects(previous, { code: "22023" });
+                    else assert.equal((await previous).rowCount, candidates);
+
+                    const current = prepareConsolidationRetention(owner, runId);
+                    if (oracleFails && gateOpen) {
+                      await assert.rejects(current, { code: "22023" });
+                    } else {
+                      assert.deepEqual(await current, {
+                        batches: 1,
+                        candidates,
+                      });
+                    }
+                  } finally {
+                    await pool.query(
+                      "DELETE FROM brain_consolidation_records WHERE owner_id=$1",
+                      [owner],
+                    );
+                  }
+                },
+              );
+            }
           }
         },
       );
