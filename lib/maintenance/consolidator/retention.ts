@@ -6,8 +6,8 @@ const PLAN_KEY = "retention:plan";
 const batchKey = (batch: number) => `retention:batch:${batch}`;
 type Plan = { batches: number; candidates: number };
 
-/** Read legacy payloads once, then persist only candidate identities in the
- * existing operational table. Atomic plan + summary survive Workflow retries.
+/** Read analysis payloads only when evaluation records are up for pruning.
+ * Atomic plan + summary survive Workflow retries.
  * No schema change. Each statement has a 10s timeout and lock waits cap at 1s.
  */
 export async function prepareConsolidationRetention(
@@ -16,6 +16,7 @@ export async function prepareConsolidationRetention(
 ): Promise<Plan> {
   "use step";
   assertOwner(ownerId);
+  const startedAt = performance.now();
   return transaction(async (db) => {
     await db.query("SET LOCAL statement_timeout='10s'");
     await db.query("SET LOCAL lock_timeout='1s'");
@@ -27,7 +28,10 @@ export async function prepareConsolidationRetention(
       `SELECT payload FROM brain_consolidation_records WHERE owner_id=$1 AND run_id=$2 AND kind='record' AND record_key=$3`,
       [ownerId, runId, PLAN_KEY],
     );
-    if (previous.rows[0]) return previous.rows[0].payload;
+    if (previous.rows[0]) {
+      const { batches, candidates } = previous.rows[0].payload;
+      return { batches, candidates };
+    }
     const result = await db.query<{ candidates: number }>(
       `WITH latest AS MATERIALIZED (
          SELECT DISTINCT ON (record_key) run_id,record_key
@@ -36,7 +40,17 @@ export async function prepareConsolidationRetention(
            AND record_key ~ '^(analysis:|evaluation:|decision:|task-keeper:)'
            AND created_at > now() - interval '60 days'
          ORDER BY record_key,created_at DESC,run_id DESC
+       ), pre_candidates AS MATERIALIZED (
+         SELECT r.run_id,r.record_key,r.created_at
+         FROM brain_consolidation_records r
+         WHERE r.owner_id=$1 AND r.kind='record'
+           AND r.created_at <= now() - interval '14 days'
+           AND NOT EXISTS (SELECT 1 FROM latest l WHERE l.record_key=r.record_key AND l.run_id=r.run_id)
+       ), gate AS MATERIALIZED (
+         -- CompactJudgment.evaluationKey always starts with 'evaluation:'.
+         SELECT EXISTS (SELECT 1 FROM pre_candidates WHERE record_key LIKE 'evaluation:%') AS needed
        ), dependencies AS MATERIALIZED (
+         -- Both consumers share this scan. EXISTS can stop it at the first legacy judgment.
          SELECT j->>'evaluationKey' AS key, j ? 'state' OR j ? 'questions' AS legacy
          FROM brain_consolidation_records r
          LEFT JOIN latest l ON l.run_id=r.run_id AND l.record_key=r.record_key
@@ -44,18 +58,19 @@ export async function prepareConsolidationRetention(
          WHERE r.owner_id=$1 AND r.kind='record' AND r.record_key LIKE 'analysis:%'
            AND (r.created_at > now() - interval '14 days' OR l.run_id IS NOT NULL)
        ), legacy AS MATERIALIZED (
-         SELECT coalesce(bool_or(legacy),false) AS protect_evaluations FROM dependencies
-       ), dependency_keys AS (
-         SELECT DISTINCT key FROM dependencies WHERE key IS NOT NULL
+         SELECT CASE WHEN (SELECT needed FROM gate) THEN EXISTS (
+           SELECT 1 FROM dependencies WHERE legacy
+         ) ELSE false END AS protect_evaluations
+       ), dependency_keys AS MATERIALIZED (
+         SELECT DISTINCT key FROM dependencies
+         WHERE (SELECT needed FROM gate) AND NOT (SELECT protect_evaluations FROM legacy)
+           AND key IS NOT NULL
        ), candidates AS (
          SELECT r.run_id,r.record_key,r.created_at,
            (row_number() OVER (ORDER BY r.created_at,r.run_id,r.record_key)-1)/$3::int AS batch
-         FROM brain_consolidation_records r
+         FROM pre_candidates r
          CROSS JOIN legacy
-         WHERE r.owner_id=$1 AND r.kind='record'
-           AND r.created_at <= now() - interval '14 days'
-           AND (NOT legacy.protect_evaluations OR r.record_key NOT LIKE 'evaluation:%')
-           AND NOT EXISTS (SELECT 1 FROM latest l WHERE l.record_key=r.record_key AND l.run_id=r.run_id)
+         WHERE (NOT legacy.protect_evaluations OR r.record_key NOT LIKE 'evaluation:%')
            -- A dependency protects every version of its key across runs.
            AND NOT EXISTS (SELECT 1 FROM dependency_keys d WHERE d.key=r.record_key)
        )
@@ -71,9 +86,10 @@ export async function prepareConsolidationRetention(
       batches: result.rows.length,
       candidates: result.rows.reduce((n, r) => n + r.candidates, 0),
     };
+    const prepareMs = Math.round(performance.now() - startedAt);
     await db.query(
       `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload) VALUES ($1,$2,'record',$3,$4::jsonb)`,
-      [ownerId, runId, PLAN_KEY, JSON.stringify(plan)],
+      [ownerId, runId, PLAN_KEY, JSON.stringify({ ...plan, prepareMs })],
     );
     return plan;
   });

@@ -16,7 +16,9 @@ type CompactEvaluation = Pick<
   Evaluation,
   (typeof compactEvaluationFields)[number]
 >;
-export type CompactJudgment = CompactEvaluation & { evaluationKey: string };
+export type CompactJudgment = CompactEvaluation & {
+  evaluationKey: ReturnType<typeof recordKeys.evaluation>;
+};
 
 /** Drop repeated page text/prompts, including verification nested in decisions.
  * Keep exact request identity and typed answers (including all probabilities).
