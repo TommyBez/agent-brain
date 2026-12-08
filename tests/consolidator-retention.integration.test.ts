@@ -8,6 +8,7 @@ import {
 import { JEV_MODEL } from "../lib/maintenance/consolidator/jev";
 import {
   prepareConsolidationRetention,
+  prepareConsolidationRetentionPage,
   pruneConsolidationBatch,
 } from "../lib/maintenance/consolidator/retention";
 import {
@@ -23,9 +24,9 @@ import { operationsStatus } from "../lib/operations";
 import { runPhase } from "../workflows/nightly";
 import { storeFixture } from "./helpers/consolidator-store";
 
-// Candidate selection before the JSONB reads were gated. Keep this independent
-// of the prepare query so it can serve as the differential oracle.
-const previousCandidates = `
+// Candidate query from main at 9b5cedec, with the original 500-row batch
+// expression and a SELECT so the oracle leaves the fixture untouched.
+const mainCandidates = `
   WITH latest AS MATERIALIZED (
     SELECT DISTINCT ON (record_key) run_id,record_key
     FROM brain_consolidation_records
@@ -33,7 +34,17 @@ const previousCandidates = `
       AND record_key ~ '^(analysis:|evaluation:|decision:|task-keeper:)'
       AND created_at > now() - interval '60 days'
     ORDER BY record_key,created_at DESC,run_id DESC
+  ), pre_candidates AS MATERIALIZED (
+    SELECT r.run_id,r.record_key,r.created_at
+    FROM brain_consolidation_records r
+    WHERE r.owner_id=$1 AND r.kind='record'
+      AND r.created_at <= now() - interval '14 days'
+      AND NOT EXISTS (SELECT 1 FROM latest l WHERE l.record_key=r.record_key AND l.run_id=r.run_id)
+  ), gate AS MATERIALIZED (
+    -- CompactJudgment.evaluationKey always starts with 'evaluation:'.
+    SELECT EXISTS (SELECT 1 FROM pre_candidates WHERE record_key LIKE 'evaluation:%') AS needed
   ), dependencies AS MATERIALIZED (
+    -- Both consumers share this scan. EXISTS can stop it at the first legacy judgment.
     SELECT j->>'evaluationKey' AS key, j ? 'state' OR j ? 'questions' AS legacy
     FROM brain_consolidation_records r
     LEFT JOIN latest l ON l.run_id=r.run_id AND l.record_key=r.record_key
@@ -41,20 +52,24 @@ const previousCandidates = `
     WHERE r.owner_id=$1 AND r.kind='record' AND r.record_key LIKE 'analysis:%'
       AND (r.created_at > now() - interval '14 days' OR l.run_id IS NOT NULL)
   ), legacy AS MATERIALIZED (
-    SELECT coalesce(bool_or(legacy),false) AS protect_evaluations FROM dependencies
-  ), dependency_keys AS (
-    SELECT DISTINCT key FROM dependencies WHERE key IS NOT NULL
+    SELECT CASE WHEN (SELECT needed FROM gate) THEN EXISTS (
+      SELECT 1 FROM dependencies WHERE legacy
+    ) ELSE false END AS protect_evaluations
+  ), dependency_keys AS MATERIALIZED (
+    SELECT DISTINCT key FROM dependencies
+    WHERE (SELECT needed FROM gate) AND NOT (SELECT protect_evaluations FROM legacy)
+      AND key IS NOT NULL
+  ), candidates AS (
+    SELECT r.run_id,r.record_key,r.created_at,
+      (row_number() OVER (ORDER BY r.created_at,r.run_id,r.record_key)-1)/500 AS batch
+    FROM pre_candidates r
+    CROSS JOIN legacy
+    WHERE (NOT legacy.protect_evaluations OR r.record_key NOT LIKE 'evaluation:%')
+      -- A dependency protects every version of its key across runs.
+      AND NOT EXISTS (SELECT 1 FROM dependency_keys d WHERE d.key=r.record_key)
   )
-  SELECT r.run_id,r.record_key,r.created_at::text,
-    ((row_number() OVER (ORDER BY r.created_at,r.run_id,r.record_key)-1)/500)::int AS batch
-  FROM brain_consolidation_records r
-  CROSS JOIN legacy
-  WHERE r.owner_id=$1 AND r.kind='record'
-    AND r.created_at <= now() - interval '14 days'
-    AND (NOT legacy.protect_evaluations OR r.record_key NOT LIKE 'evaluation:%')
-    AND NOT EXISTS (SELECT 1 FROM latest l WHERE l.record_key=r.record_key AND l.run_id=r.run_id)
-    AND NOT EXISTS (SELECT 1 FROM dependency_keys d WHERE d.key=r.record_key)
-  ORDER BY r.created_at,r.run_id,r.record_key`;
+  SELECT run_id,record_key,created_at::text,batch::int
+  FROM candidates ORDER BY candidates.created_at,candidates.run_id,candidates.record_key`;
 
 test(
   "retention: bounded owner-only pruning, compact diagnostics and stable-page reuse",
@@ -78,7 +93,7 @@ test(
     };
     try {
       await t.test(
-        "retention: matches the previous prepare at a fixed clock",
+        "retention: matches main across pages and retries at a fixed clock",
         async (differential) => {
           type Candidate = {
             run_id: string;
@@ -87,19 +102,19 @@ test(
             batch: number;
           };
           for (const [name, hasCandidates, hasLegacy, count] of [
-            ["no evaluation candidates", false, false, 500],
+            ["no evaluation candidates", false, false, 1502],
             [
               "no evaluation candidates with a legacy judgment",
               false,
               true,
-              500,
+              1502,
             ],
-            ["legacy protects evaluation candidates", true, true, 500],
+            ["legacy protects evaluation candidates", true, true, 1502],
             [
               "compact judgments protect only referenced evaluations",
               true,
               false,
-              501,
+              1502,
             ],
           ] as const) {
             await differential.test(name, async (scenario) => {
@@ -122,7 +137,7 @@ test(
                     await client.query(
                       `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload,created_at)
                    SELECT $1,'old-'||n,'record','run','{}',now()-interval '15 days'
-                   FROM generate_series(1,498) n
+                   FROM generate_series(1,1498) n
                    UNION ALL
                    SELECT $1,run_id,'record',record_key,payload,now()-age
                    FROM (VALUES
@@ -130,7 +145,10 @@ test(
                      ('inside-14','run','{}',interval '14 days' - interval '1 microsecond'),
                      ('at-60','analysis:expired','{"judgments":[{"questions":{}}]}',interval '60 days'),
                      ('inside-60','analysis:still-latest','{}',interval '60 days' - interval '1 microsecond'),
+                     ('a-cross-page','analysis:across-page','{"judgments":{}}',interval '20 days'),
+                     ('z-cross-page','analysis:across-page','{"judgments":[{"evaluationKey":"run:referenced"}]}',interval '20 days'),
                      ('analysis','analysis:kept',$2::jsonb,interval '20 days'),
+                     ('ragged','run:referenced','{}',interval '15 days' + interval '1 microsecond'),
                      ('latest','evaluation:referenced','{}'::jsonb,interval '40 days'),
                      ('referenced-a','evaluation:referenced','{}'::jsonb,interval '70 days'),
                      ('referenced-b','evaluation:referenced','{}'::jsonb,interval '80 days'),
@@ -151,7 +169,7 @@ test(
                       ],
                     );
                     expected = (
-                      await client.query<Candidate>(previousCandidates, [owner])
+                      await client.query<Candidate>(mainCandidates, [owner])
                     ).rows;
                     return result;
                   },
@@ -160,7 +178,72 @@ test(
               });
               try {
                 const runId = "retention-differential";
-                const plan = await prepareConsolidationRetention(owner, runId);
+                let plan = await prepareConsolidationRetentionPage(
+                  owner,
+                  runId,
+                  0,
+                );
+                assert.equal(plan, null);
+                const readCheckpoint = async () =>
+                  (
+                    await pool.query(
+                      `SELECT payload FROM brain_consolidation_records
+                     WHERE owner_id=$1 AND run_id=$2 AND kind='record' AND record_key='retention:prepare'`,
+                      [owner, runId],
+                    )
+                  ).rows[0].payload;
+                const first = await readCheckpoint();
+                assert.equal(first.phase, "source");
+                assert.equal(first.step, 1);
+                for (let step = 1; !plan; step++) {
+                  const before = await readCheckpoint();
+                  if (
+                    step === 1 ||
+                    (before.phase === "dependencies" && before.workDone === 1)
+                  ) {
+                    // Fail after page writes, just before COMMIT. The checkpoint
+                    // and its writes must roll back together.
+                    scenario.mock.method(pool, "connect", async () => {
+                      scenario.mock.restoreAll();
+                      const client = await pool.connect();
+                      const query = client.query.bind(client);
+                      scenario.mock.method(
+                        client,
+                        "query",
+                        async (statement: string, values?: unknown[]) => {
+                          if (statement !== "COMMIT")
+                            return query(statement, values);
+                          scenario.mock.restoreAll();
+                          throw new Error("synthetic pre-commit interruption");
+                        },
+                      );
+                      return client;
+                    });
+                    await assert.rejects(
+                      prepareConsolidationRetentionPage(owner, runId, step),
+                      /pre-commit interruption/,
+                    );
+                    assert.deepEqual(await readCheckpoint(), before);
+                  }
+                  plan = await prepareConsolidationRetentionPage(
+                    owner,
+                    runId,
+                    step,
+                  );
+                  if (!plan) {
+                    const committed = await readCheckpoint();
+                    // A retry after COMMIT must also leave every page in place.
+                    assert.equal(
+                      await prepareConsolidationRetentionPage(
+                        owner,
+                        runId,
+                        step,
+                      ),
+                      null,
+                    );
+                    assert.deepEqual(await readCheckpoint(), committed);
+                  }
+                }
                 const { rows } = await pool.query<Candidate>(
                   `SELECT r.run_id,r.record_key,r.created_at::text,split_part(b.record_key,':',3)::int AS batch
                  FROM brain_consolidation_records b
@@ -203,6 +286,48 @@ test(
                   plan,
                 );
                 assert.deepEqual(await readPlan(), stored);
+                const staged = await pool.query(
+                  `SELECT 1 FROM brain_consolidation_records WHERE owner_id=$1
+                   AND (run_id LIKE $2 OR run_id LIKE $3 OR record_key='retention:prepare')`,
+                  [
+                    owner,
+                    `${first.stagingId}:%`,
+                    `retention:${first.stagingId}:%`,
+                  ],
+                );
+                assert.equal(staged.rowCount, 0);
+                const readSource = async () =>
+                  (
+                    await pool.query<Omit<Candidate, "batch">>(
+                      `SELECT run_id,record_key,created_at::text FROM brain_consolidation_records
+                     WHERE owner_id=$1 AND kind='record' AND run_id<>$2
+                     ORDER BY created_at,run_id,record_key`,
+                      [owner, runId],
+                    )
+                  ).rows;
+                const before = await readSource();
+                for (let batch = 0; batch < plan.batches; batch++) {
+                  const deleted = expected.filter((row) => row.batch === batch);
+                  const remove = new Set(
+                    deleted.map(({ run_id, record_key }) =>
+                      JSON.stringify([run_id, record_key]),
+                    ),
+                  );
+                  assert.equal(
+                    await pruneConsolidationBatch(owner, runId, batch),
+                    deleted.length,
+                  );
+                  assert.equal(
+                    await pruneConsolidationBatch(owner, runId, batch),
+                    deleted.length,
+                  );
+                  for (let i = before.length - 1; i >= 0; i--) {
+                    const { run_id, record_key } = before[i];
+                    if (remove.has(JSON.stringify([run_id, record_key])))
+                      before.splice(i, 1);
+                  }
+                  assert.deepEqual(await readSource(), before);
+                }
               } finally {
                 await pool.query(
                   "DELETE FROM brain_consolidation_records WHERE owner_id IN ($1,$2)",
@@ -239,8 +364,8 @@ test(
                       [owner, JSON.stringify(payload), gateOpen],
                     );
                     const candidates = gateOpen ? 2 : 1;
-                    const previous = pool.query(previousCandidates, [owner]);
-                    if (oracleFails)
+                    const previous = pool.query(mainCandidates, [owner]);
+                    if (oracleFails && gateOpen)
                       await assert.rejects(previous, { code: "22023" });
                     else assert.equal((await previous).rowCount, candidates);
 
