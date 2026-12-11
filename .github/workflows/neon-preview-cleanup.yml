@@ -1,53 +1,39 @@
 name: Cleanup Neon preview branch
 
-# The default-branch schedule also sees closed PRs with merge conflicts and
-# PRs whose Git branch has been deleted.
+# The Neon/Vercel integration creates preview/<git-branch> databases.
+# This workflow deletes the matching preview when a same-repository PR closes.
+# Requires the repository variable NEON_PROJECT_ID and secret NEON_API_KEY.
+# pull_request_target also runs for closed PRs with merge conflicts. Never
+# check out or execute PR code here; the job skips fork PRs.
 on:
-  schedule:
-    - cron: '7,17,27,37,47,57 * * * *'
+  pull_request:
+    types: [closed]
 
-permissions:
-  contents: read
-  pull-requests: read
-
-concurrency:
-  group: neon-preview-cleanup
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
   delete-neon-branch:
-    name: Delete closed PR preview branches
-    if: github.repository == 'TommyBez/agent-brain'
+    name: Delete Neon preview branch
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Check out the scheduled default-branch commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-
-      - name: Delete matching Neon previews
+      # The upstream action interpolates its branch input into Bash. Reject
+      # shell syntax before giving it the cleanup credential.
+      - name: Validate preview branch name
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          GIT_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
-          node --input-type=module <<'JS'
-          import { cleanupNeonPreviews } from './scripts/cleanup-neon-previews.mts';
+          if [[ ! "$GIT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Preview cleanup requires a branch name containing only letters, digits, dots, underscores, slashes, or hyphens."
+            exit 1
+          fi
 
-          const result = await cleanupNeonPreviews({
-            repository: process.env.GITHUB_REPOSITORY,
-            defaultBranch: process.env.GITHUB_REF_NAME,
-            githubToken: process.env.GH_TOKEN,
-            projectId: process.env.NEON_PROJECT_ID,
-            neonApiKey: process.env.NEON_API_KEY,
-          });
-          console.log(JSON.stringify(result));
-          JS
+      - name: Delete branch preview/${{ github.event.pull_request.head.ref }}
+        uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch: preview/${{ github.event.pull_request.head.ref }}
+          api_key: ${{ secrets.NEON_API_KEY }}

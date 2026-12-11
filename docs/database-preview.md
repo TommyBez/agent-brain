@@ -22,7 +22,7 @@ Drizzle build step.
 | --- | --- | --- |
 | Push a feature branch | Neon `preview/<git-branch>` | Vercel builds against the injected preview URLs and applies pending migrations |
 | Merge to `main` | Neon production branch | The production build applies pending migrations before building the app |
-| Close a same-repository PR | Its `preview/<git-branch>` | GitHub's scheduled cleanup checks for merged and unmerged closures every 10 minutes |
+| Merge a same-repository PR or close it without merge conflicts | Its `preview/<git-branch>` | The Neon action deletes the preview branch |
 | Local development | The database configured locally | Use a separate development branch and run migrations explicitly |
 
 ## Vercel and Neon configuration
@@ -55,7 +55,7 @@ For `.github/workflows/neon-preview-cleanup.yml`, configure:
 
 - Repository variable `NEON_PROJECT_ID`: the Neon project connected to Vercel.
 - Repository secret `NEON_API_KEY`: a project-scoped Neon API key authorized to
-  list and delete branches in that project. Create it in Neon organization settings under
+  delete branches in that project. Create it in Neon organization settings under
   **API keys**, select **Project-scoped**, and choose only Agent Brain. Save the
   key as an Actions secret in `TommyBez/agent-brain`; no additional GitHub App
   installation is needed.
@@ -63,22 +63,24 @@ For `.github/workflows/neon-preview-cleanup.yml`, configure:
 On 2026-09-16, `NEON_PROJECT_ID` was verified as
 `crimson-queen-75233553`, and the project-scoped key
 `agent-brain-preview-cleanup` was saved as `NEON_API_KEY` and its presence verified
-in the repository. The schedule becomes active once the workflow is merged into
-`main`.
+in the repository.
 
-Every 10 minutes, the workflow runs its script from the default branch and reads
-PRs closed in the previous 24 hours via the GitHub API. This covers merged and
-unmerged PRs, including merge conflicts and deleted Git branches. The overlapping
-window lets later runs retry failed or missed cleanups. The cleanup targets one
-hour after PR closure. [GitHub can delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+Cleanup uses `pull_request` with `types: [closed]` and
+`neondatabase/delete-branch-action@v3`, following the [Neon cleanup guide](https://neon.com/docs/guides/vercel-branch-cleanup).
+This works with the [GitHub Actions default policy enforced from December 2, 2026](https://blog.github.com/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/),
+which blocks `pull_request_target` in affected public repositories. The job
+uses the repository variable and secret only for same-repository PRs. It skips
+forks and runs without a checkout of PR code.
 
-The script skips forks, `main`, and the default Git branch. It validates each Git
-ref and deletes only an exact `preview/<git-branch>` match by Neon branch ID.
-Default or protected Neon branches are retained, as are previews whose Git branch
-has moved since closure or is still used by an open same-repository PR. A missing
-preview or a 404 on deletion counts as already cleaned up. Other API errors fail
-the run. The job uses read-only GitHub permissions and passes the Neon key only
-to the cleanup step.
+The workflow validates branch names before invoking the action because its
+branch input is interpolated into Bash upstream. Names containing characters
+outside letters, digits, dots, underscores, slashes, and hyphens fail cleanup
+before the secret is used and require manual branch cleanup.
+
+Merges and closures without merge conflicts trigger cleanup. If a PR is closed
+without merging while it has a merge conflict, [GitHub does not start the workflow](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+and an existing preview may remain. If the Neon branch was already deleted or
+was never created, the action reports an error and there is no orphaned preview.
 
 The CI workflow runs lint, type checking, unit tests, and `pnpm db:check` without
 provider credentials. The database check validates Drizzle metadata and generates
@@ -102,5 +104,5 @@ running code never queries columns already removed from the database.
 For a feature-branch deployment, inspect the Neon branch and Vercel environment
 assignment, then confirm the migration step and application build succeeded.
 Check that the preview URL serves the expected code against that preview DB.
-After closing the PR, inspect the next scheduled cleanup workflow result and confirm the
+After closing the PR, inspect the cleanup workflow result and confirm the
 matching preview branch was removed while production and development remain.
