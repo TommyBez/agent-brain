@@ -298,6 +298,13 @@ test(
              SELECT $1,'ordinary-'||n,'record','run','{}'::jsonb,now()-interval '15 days'
              FROM generate_series(1,1001) n
              UNION ALL
+             SELECT $1,'0-unused-page','receipt',n::text,'{}'::jsonb,now()
+             FROM generate_series(1,1000) n
+             UNION ALL
+             SELECT $1,'before-epoch','record','run','{}'::jsonb,'1969-12-31 23:59:59.999999+00'::timestamptz
+             UNION ALL
+             SELECT $1,'negative-infinity','record','run','{}'::jsonb,'-infinity'::timestamptz
+             UNION ALL
              SELECT $1,'analysis','record','analysis:retry','{"judgments":[{"evaluationKey":"evaluation:keep"}]}',now()
              UNION ALL
              SELECT $1,'evaluation','record','evaluation:keep','{}',now()-interval '70 days'`,
@@ -345,6 +352,18 @@ test(
                     }
                     const started = performance.now();
                     const result = await query(statement, values);
+                    if (
+                      statement.includes("WITH page AS MATERIALIZED") &&
+                      values?.[1] === null
+                    ) {
+                      assert.deepEqual(result.rows, [
+                        {
+                          cursor: ["0-unused-page", "receipt", "999"],
+                          candidates: [],
+                          analyses: [],
+                        },
+                      ]);
+                    }
                     statements++;
                     slowestStatementMs = Math.max(
                       slowestStatementMs,
@@ -363,7 +382,7 @@ test(
               } else {
                 assert.deepEqual(
                   await prepareConsolidationRetention(owner, runId),
-                  { batches: 3, candidates: 1001 },
+                  { batches: 3, candidates: 1003 },
                 );
                 retry.diagnostic(
                   JSON.stringify({
@@ -376,13 +395,13 @@ test(
               return cursors;
             };
             const initial = await invoke(true);
-            assert.equal(initial.length, 2);
-            assert.equal(initial[0], null);
+            assert.equal(initial.length, 3);
+            assert.deepEqual(initial.slice(0, 2), [null, "0-unused-page"]);
             const retained = await pool.query(
               "SELECT count(*)::int AS n FROM brain_consolidation_records WHERE owner_id=$1",
               [owner],
             );
-            assert.equal(retained.rows[0].n, 1003);
+            assert.equal(retained.rows[0].n, 2005);
             assert.deepEqual(await output(pool), []);
             assert.deepEqual(await invoke(false), initial);
             assert.deepEqual(await output(pool), expected.rows);

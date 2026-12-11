@@ -10,13 +10,11 @@ const batchKey = (batch: number) => `retention:batch:${batch}`;
 
 type Plan = { batches: number; candidates: number };
 type RecordKey = { run_id: string; record_key: string };
-type Identity = RecordKey & { created_at: string };
-type Candidate = Identity & { timestampUs: bigint | null };
-type SourceRow = Identity & {
-  kind: string;
-  old: boolean;
-  latest: boolean;
-  timestamp_us: string | null;
+type Candidate = RecordKey & { timestampUs: bigint | null };
+type SourcePage = {
+  cursor: [runId: string, kind: string, recordKey: string] | null;
+  candidates: [runId: string, recordKey: string, timestampUs: string | null][];
+  analyses: [runId: string, recordKey: string][];
 };
 
 /** The nightly owner lock spans this step. Only the final batches and plan
@@ -82,17 +80,30 @@ export async function prepareConsolidationRetention(
         const offset = batch * BATCH_SIZE;
         const rows = eligible
           .slice(offset, offset + BATCH_SIZE)
-          .map(({ run_id, record_key, created_at }) => ({
+          .map(({ run_id, record_key, timestampUs }) => ({
             run_id,
             record_key,
-            created_at,
+            timestamp_us: timestampUs?.toString() ?? null,
           }));
-        batches.push({ record_key: batchKey(batch), payload: { rows } });
+        batches.push({ record_key: batchKey(batch), rows });
       }
+      // Reconstruct the stored timestamptz in PostgreSQL. Split epoch
+      // microseconds into UTC days and a remainder to preserve precision.
       await db.query(
         `INSERT INTO brain_consolidation_records(owner_id,run_id,kind,record_key,payload)
-         SELECT $1,$2,'record',record_key,payload
-         FROM jsonb_to_recordset($3::jsonb) AS b(record_key text,payload jsonb)`,
+         SELECT $1,$2,'record',b.record_key,jsonb_build_object('rows',(
+           SELECT jsonb_agg(jsonb_build_object(
+             'run_id',r.run_id,'record_key',r.record_key,'created_at',
+             CASE WHEN r.timestamp_us IS NULL THEN '-infinity'::timestamptz
+               ELSE (timestamp 'epoch' + make_interval(days => (r.timestamp_us / 86400000000)::int)
+                 + (r.timestamp_us % 86400000000) * interval '1 microsecond') AT TIME ZONE 'UTC'
+             END
+           ) ORDER BY r.ordinality)
+           FROM ROWS FROM (jsonb_to_recordset(b.rows) AS (
+             run_id text,record_key text,timestamp_us bigint
+           )) WITH ORDINALITY AS r
+         ))
+         FROM jsonb_to_recordset($3::jsonb) AS b(record_key text,rows jsonb)`,
         [ownerId, runId, JSON.stringify(batches)],
       );
     }
@@ -109,60 +120,54 @@ export async function prepareConsolidationRetention(
 async function scanRetentionRecords(db: PoolClient, ownerId: string) {
   const candidates: Candidate[] = [];
   const analyses: RecordKey[] = [];
-  let cursor: SourceRow | undefined;
+  let cursor: SourcePage["cursor"] = null;
   do {
     // Limit raw PK entries before filtering. The latest lookup seeks straight
     // to the first version inside 60 days using the existing cache index.
-    const { rows } = await db.query<SourceRow>(
+    const {
+      rows: [page],
+    }: { rows: SourcePage[] } = await db.query<SourcePage>(
       `WITH page AS MATERIALIZED (
          SELECT run_id,kind,record_key,created_at,created_at <= now() - interval '14 days' AS old
          FROM brain_consolidation_records
          WHERE owner_id=$1 AND ($2::text IS NULL OR (run_id,kind,record_key)>($2,$3,$4))
          ORDER BY run_id,kind,record_key LIMIT $5
+       ), classified AS MATERIALIZED (
+         SELECT p.run_id,p.record_key,p.created_at,p.old,p.record_key LIKE 'analysis:%' AS analysis,
+           CASE WHEN p.old AND p.record_key ~ '^(analysis:|evaluation:|decision:|task-keeper:)'
+           THEN coalesce(p.run_id=(
+             SELECT r.run_id FROM brain_consolidation_records r
+             WHERE r.owner_id=$1 AND r.kind='record' AND r.record_key=p.record_key
+               AND r.created_at > now() - interval '60 days'
+             ORDER BY r.created_at DESC,r.run_id DESC LIMIT 1
+           ),false) ELSE false END AS latest
+         FROM page p
+         WHERE p.kind='record' AND (p.old OR p.record_key LIKE 'analysis:%')
        )
-       SELECT p.run_id,p.kind,p.record_key,p.old,to_jsonb(p.created_at) AS created_at,
-         CASE WHEN p.old AND isfinite(p.created_at)
-           THEN trunc(extract(epoch FROM p.created_at)*1000000)::text END AS timestamp_us,
-         CASE WHEN p.kind='record' AND p.old
-           AND p.record_key ~ '^(analysis:|evaluation:|decision:|task-keeper:)'
-         THEN coalesce(p.run_id=(
-           SELECT r.run_id FROM brain_consolidation_records r
-           WHERE r.owner_id=$1 AND r.kind='record' AND r.record_key=p.record_key
-             AND r.created_at > now() - interval '60 days'
-           ORDER BY r.created_at DESC,r.run_id DESC LIMIT 1
-         ),false) ELSE false END AS latest
-       FROM page p ORDER BY p.run_id,p.kind,p.record_key`,
-      [
-        ownerId,
-        cursor?.run_id ?? null,
-        cursor?.kind,
-        cursor?.record_key,
-        PAGE_SIZE,
-      ],
+       SELECT CASE WHEN (SELECT count(*) FROM page) = $5::int THEN (
+           SELECT ARRAY[run_id,kind,record_key] FROM page
+           ORDER BY run_id DESC,kind DESC,record_key DESC LIMIT 1
+         ) END AS cursor,
+         coalesce(jsonb_agg(jsonb_build_array(run_id,record_key,
+           CASE WHEN isfinite(created_at)
+             THEN trunc(extract(epoch FROM created_at)*1000000)::text END
+         ) ORDER BY run_id,record_key) FILTER (WHERE old AND NOT latest),'[]'::jsonb) AS candidates,
+         coalesce(jsonb_agg(jsonb_build_array(run_id,record_key) ORDER BY run_id,record_key)
+           FILTER (WHERE analysis AND (NOT old OR latest)),'[]'::jsonb) AS analyses
+       FROM classified`,
+      [ownerId, ...(cursor ?? [null, null, null]), PAGE_SIZE],
     );
-    for (const {
-      run_id,
-      kind,
-      record_key,
-      created_at,
-      old,
-      latest,
-      timestamp_us,
-    } of rows) {
-      if (kind !== "record") continue;
-      if (old && !latest) {
-        candidates.push({
-          run_id,
-          record_key,
-          created_at,
-          timestampUs: timestamp_us === null ? null : BigInt(timestamp_us),
-        });
-      }
-      if ((!old || latest) && record_key.startsWith("analysis:")) {
-        analyses.push({ run_id, record_key });
-      }
+    for (const [run_id, record_key, timestampUs] of page.candidates) {
+      candidates.push({
+        run_id,
+        record_key,
+        timestampUs: timestampUs === null ? null : BigInt(timestampUs),
+      });
     }
-    cursor = rows.length === PAGE_SIZE ? rows.at(-1) : undefined;
+    for (const [run_id, record_key] of page.analyses) {
+      analyses.push({ run_id, record_key });
+    }
+    cursor = page.cursor;
   } while (cursor);
   return { candidates, analyses };
 }
