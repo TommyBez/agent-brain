@@ -22,7 +22,7 @@ Drizzle build step.
 | --- | --- | --- |
 | Push a feature branch | Neon `preview/<git-branch>` | Vercel builds against the injected preview URLs and applies pending migrations |
 | Merge to `main` | Neon production branch | The production build applies pending migrations before building the app |
-| Close a same-repository PR | Its `preview/<git-branch>` | GitHub deletes that Neon preview branch, whether merged or closed without merging |
+| Merge a same-repository PR or close it without merge conflicts | Its `preview/<git-branch>` | The Neon action deletes the preview branch |
 | Local development | The database configured locally | Use a separate development branch and run migrations explicitly |
 
 ## Vercel and Neon configuration
@@ -63,18 +63,24 @@ For `.github/workflows/neon-preview-cleanup.yml`, configure:
 On 2026-09-16, `NEON_PROJECT_ID` was verified as
 `crimson-queen-75233553`, and the project-scoped key
 `agent-brain-preview-cleanup` was saved as `NEON_API_KEY` and its presence verified
-in the repository. Cleanup becomes active once the workflow is merged into
-`main`; an actual PR-close cleanup run has not yet been verified.
+in the repository.
 
-Cleanup runs on `pull_request_target` close events and only for pull requests
-whose head repository matches the current repository. It runs no checkout or PR
-code. The official Neon action resolves the exact `preview/<git-branch>` name
-and deletes that branch. Fork PRs are skipped.
+Cleanup uses `pull_request` with `types: [closed]` and
+`neondatabase/delete-branch-action@v3`, following the [Neon cleanup guide](https://neon.com/docs/guides/vercel-branch-cleanup).
+This works with the [GitHub Actions default policy enforced from December 2, 2026](https://blog.github.com/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/),
+which blocks `pull_request_target` in affected public repositories. The job
+uses the repository variable and secret only for same-repository PRs. It skips
+forks and runs without a checkout of PR code.
 
 The workflow validates branch names before invoking the action because its
 branch input is interpolated into Bash upstream. Names containing characters
 outside letters, digits, dots, underscores, slashes, and hyphens fail cleanup
 before the secret is used and require manual branch cleanup.
+
+Merges and closures without merge conflicts trigger cleanup. If a PR is closed
+without merging while it has a merge conflict, [GitHub does not start the workflow](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+and an existing preview may remain. If the Neon branch was already deleted or
+was never created, the action reports an error and there is no orphaned preview.
 
 The CI workflow runs lint, type checking, unit tests, and `pnpm db:check` without
 provider credentials. The database check validates Drizzle metadata and generates

@@ -6,7 +6,7 @@ name: Cleanup Neon preview branch
 # pull_request_target also runs for closed PRs with merge conflicts. Never
 # check out or execute PR code here; the job skips fork PRs.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions: {}
