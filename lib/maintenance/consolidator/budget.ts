@@ -3,6 +3,8 @@ import { getPool } from "../../db";
 import { tasksEnabledAccountCount } from "../../tasks/feature";
 import type { SpendPurpose } from "../../tasks/types";
 import { type GatewayCall, gatewayRequest } from "../gateway";
+import { failureDiagnostic } from "./diagnostics";
+import { JEV_MODEL } from "./jev";
 
 export const DAILY_BUDGET_NANO = 1_000_000_000;
 
@@ -48,6 +50,15 @@ export async function presentAccountCount() {
   return rows[0]?.count ?? 0;
 }
 export const EDITOR_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+
+type TokenPrice = Readonly<{ input: number; output: number }>;
+const jevPrice: TokenPrice = { input: 42, output: 0 };
+const nanoPerToken: ReadonlyMap<string, TokenPrice> = new Map([
+  ["typesafe-ai/jev", jevPrice],
+  [JEV_MODEL, jevPrice],
+  [EDITOR_MODEL, { input: 150, output: 600 }],
+]);
+
 export class BudgetExhaustedError extends Error {
   constructor(readonly purpose: Exclude<SpendPurpose, "task_links"> = "pages") {
     super(
@@ -63,6 +74,31 @@ function object(value: unknown): Record<string, unknown> {
     ? (value as Record<string, unknown>)
     : {};
 }
+
+/** Estimate for the current text requests, including their JSON and framing. */
+export function estimateSpendNano(body: unknown): number | null {
+  const request = object(body);
+  const price = nanoPerToken.get(String(request.model));
+  if (!price) return null;
+  const serialized = JSON.stringify(body);
+  if (serialized === undefined) return null;
+
+  // Three UTF-8 bytes per token allows for dense JSON and weighs multibyte
+  // text. The archived Jev samples needed up to 210 extra input tokens at
+  // that ratio, so allow 256 for provider framing.
+  const input = Math.ceil(Buffer.byteLength(serialized) / 3) + 256;
+  if (price.output === 0) return input * price.input;
+
+  for (const limit of [request.max_completion_tokens, request.max_tokens]) {
+    if (typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0)
+      return input * price.input + limit * price.output;
+  }
+  // The uncapped editor returns replacement text and optional summaries from
+  // its evidence. Allow up to the input size in tokens for that JSON, plus
+  // 8,192 for reasoning (the editor truncation fixture includes 8,000).
+  return input * price.input + (input + 8192) * price.output;
+}
+
 export function actualCost(raw: unknown, model: string): number | null {
   const response = object(raw);
   const gateway = object(object(response.providerMetadata).gateway);
@@ -75,33 +111,32 @@ export function actualCost(raw: unknown, model: string): number | null {
     Number(cost) >= 0
   )
     return Math.ceil(Number(cost) * 1e9);
+  const price = nanoPerToken.get(model);
+  if (!price) return null;
   const input = usage.inputTokens ?? usage.prompt_tokens;
   const output = usage.outputTokens ?? usage.completion_tokens;
   if (typeof input !== "number" || !Number.isFinite(input) || input < 0)
     return null;
-  if (model === "typesafe-ai/jev" || model === "typesafe-ai/jev-1.14.0")
-    return Math.ceil(input * 42);
-  if (
-    model === EDITOR_MODEL &&
-    typeof output === "number" &&
-    Number.isFinite(output) &&
-    output >= 0
-  )
-    return Math.ceil(input * 150 + output * 600);
-  return null;
+  if (price.output === 0) return Math.ceil(input * price.input);
+  if (typeof output !== "number" || !Number.isFinite(output) || output < 0)
+    return null;
+  return Math.ceil(input * price.input + output * price.output);
 }
 
 /** Start a physical attempt while recorded UTC-day spend is below the target.
  * The target is one dollar for each allowlisted account that exists, shared by
  * every owner; the purpose's soft cap, sized by how many of those accounts have
  * the task manager on, applies inside it.
- * In-flight and unknown costs do not reserve credit; a completed call may overshoot.
+ * Known-model attempts reserve their estimated cost in actual_nano until it
+ * can be replaced with actual cost or cleared. Unknown estimates stay NULL.
+ * The check uses already recorded spend, so the newly admitted call may overshoot.
  */
 export async function startSpend(
   ownerId: string,
   runId: string,
   model: string,
   purpose: Exclude<SpendPurpose, "task_links"> = "pages",
+  reservation: number | null = null,
 ): Promise<string> {
   if (!(["pages", "task_keeper"] as readonly string[]).includes(purpose))
     throw new Error("Unknown spending purpose");
@@ -110,8 +145,8 @@ export async function startSpend(
     tasksEnabledAccountCount(),
   ]);
   const result = await getPool().query<{ id: string }>(
-    `INSERT INTO brain_consolidation_spend(owner_id,run_id,model,day,purpose)
-     SELECT $1,$2,$3,(now() AT TIME ZONE 'UTC')::date,$4
+    `INSERT INTO brain_consolidation_spend(owner_id,run_id,model,day,purpose,actual_nano)
+     SELECT $1,$2,$3,(now() AT TIME ZONE 'UTC')::date,$4,$8
      WHERE (SELECT COALESCE(sum(actual_nano),0) FROM brain_consolidation_spend
             WHERE day=(now() AT TIME ZONE 'UTC')::date) < $5
        AND (SELECT COALESCE(sum(actual_nano),0) FROM brain_consolidation_spend
@@ -126,13 +161,14 @@ export async function startSpend(
       dailyBudgetNano(accounts),
       spendPurposeGroup(purpose),
       purposeBudgetNano(purpose, accounts, taskAccounts),
+      reservation,
     ],
   );
   if (!result.rows.length) throw new BudgetExhaustedError(purpose);
   return result.rows[0].id;
 }
 
-/** Known cost of one run's calls for these purposes; unknown costs count as zero. */
+/** Recorded costs and outstanding reservations for one run and these purposes. */
 export async function recordedSpendNano(
   ownerId: string,
   runId: string,
@@ -146,6 +182,27 @@ export async function recordedSpendNano(
   return Number(rows[0]?.total ?? 0);
 }
 
+async function updateSpendBestEffort(
+  id: string,
+  cost: number | null,
+  operation: "reconcile" | "release",
+) {
+  try {
+    await getPool().query(
+      "UPDATE brain_consolidation_spend SET actual_nano=$2 WHERE id=$1",
+      [id, cost],
+    );
+  } catch (error) {
+    // Keep the reservation and let the caller use the paid response or the
+    // original provider error. Log only the safe SQL diagnostic and row ID.
+    console.error("consolidation.spend_update_error", {
+      id,
+      operation,
+      ...failureDiagnostic(error),
+    });
+  }
+}
+
 export function budgetedGateway(
   ownerId: string,
   runId: string,
@@ -156,14 +213,21 @@ export function budgetedGateway(
     body: unknown,
   ): Promise<T> => {
     const model = String(object(body).model);
-    const id = await startSpend(ownerId, runId, model, purpose);
-    const response = await gatewayRequest<T>(path, body);
-    const cost = actualCost(response, model);
-    if (cost !== null)
-      await getPool().query(
-        "UPDATE brain_consolidation_spend SET actual_nano=$2 WHERE id=$1",
-        [id, cost],
-      );
+    const id = await startSpend(
+      ownerId,
+      runId,
+      model,
+      purpose,
+      estimateSpendNano(body),
+    );
+    let response: T;
+    try {
+      response = await gatewayRequest<T>(path, body);
+    } catch (error) {
+      await updateSpendBestEffort(id, null, "release");
+      throw error;
+    }
+    await updateSpendBestEffort(id, actualCost(response, model), "reconcile");
     return response;
   };
 }

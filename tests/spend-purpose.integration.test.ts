@@ -280,7 +280,7 @@ test(
           300_000,
         );
         assert.equal(
-          await recordedSpendNano(owner, "night", ["task_keeper"]),
+          await recordedSpendNano(owner, "night", ["task_links"]),
           0,
         );
         assert.equal(
