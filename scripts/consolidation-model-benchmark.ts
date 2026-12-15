@@ -75,8 +75,11 @@ const { values } = parseArgs({
   },
 });
 
-async function save(path: string, value: unknown) {
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+async function save(path: string, value: unknown, flag: "w" | "wx" = "w") {
+  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, {
+    mode: 0o600,
+    flag,
+  });
 }
 async function synthetic(): Promise<Case[]> {
   return JSON.parse(
@@ -87,6 +90,11 @@ async function synthetic(): Promise<Case[]> {
 async function prepare() {
   if (!values.owner)
     throw new Error("--owner is required for read-only preparation");
+  const out = resolve(values.out as string);
+  const datasetPath = resolve(values.dataset as string);
+  const manifestPath = resolve(out, "manifest.json");
+  if (datasetPath === manifestPath)
+    throw new Error("--dataset must be distinct from the output manifest");
   loadEnvConfig(process.cwd());
   const client = new Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
@@ -146,10 +154,9 @@ async function prepare() {
       cutoff: "2026-10-31T23:59:59Z",
       cases,
     };
-    const out = resolve(values.out as string);
     await mkdir(out, { recursive: true, mode: 0o700 });
-    await save(resolve(values.dataset as string), dataset);
-    await save(resolve(out, "manifest.json"), {
+    await save(datasetPath, dataset, "wx");
+    await save(manifestPath, {
       ...dataset,
       cases: cases.map(({ request, expected, ...c }) => ({
         ...c,

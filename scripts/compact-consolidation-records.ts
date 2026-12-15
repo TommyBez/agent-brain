@@ -2,9 +2,9 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { Client } from "pg";
 import { evaluationCacheKey } from "../lib/maintenance/consolidator/compact-record";
+import { recordKeys } from "../lib/maintenance/consolidator/keys";
 import type { EvaluationRequest } from "../lib/maintenance/consolidator/types";
 
-type Options = { execute: boolean; batchSize: number; owner?: string };
 type RecordId = {
   owner_id: string;
   run_id: string;
@@ -12,6 +12,17 @@ type RecordId = {
   record_key: string;
 };
 type Prefix = "analysis:" | "evaluation:";
+type Totals = Record<Prefix, { rows: number; estimatedBytesSaved: number }>;
+type Options = {
+  execute: boolean;
+  batchSize: number;
+  owner?: string;
+  maxRows?: number;
+  onBatch?: (
+    progress: { cursor: RecordId; rows: number; estimatedBytesSaved: number },
+    totals: Totals,
+  ) => void;
+};
 type BatchStats = {
   prefix: Prefix;
   rows: string;
@@ -33,17 +44,21 @@ export function assertExecutionWindow(now: Date) {
 const analysis = "record_key LIKE 'analysis:%'";
 const evaluation = "record_key LIKE 'evaluation:%'";
 const deadJudgmentFields = "ARRAY['state','questions','providerMetadata']";
+// The SHA-256 placeholder has the same rendered length as a real evaluation
+// key, so dry-run can estimate the new payload without fetching requests.
+const dryRunKey = recordKeys.evaluation("0".repeat(64));
 
 async function selectBatch(
   client: Client,
-  options: Options,
+  { execute, owner }: Options,
   cursor: RecordId | undefined,
+  batchSize: number,
 ) {
   return client.query<
-    RecordId & { requests: Record<string, EvaluationRequest> }
+    RecordId & { requests?: Record<string, EvaluationRequest> }
   >(
     `WITH batch AS MATERIALIZED (
-       SELECT owner_id,run_id,kind,record_key,payload
+       SELECT owner_id,run_id,kind,record_key${execute ? ",payload" : ""}
        FROM brain_consolidation_records
        WHERE kind='record'
          AND ($1::text IS NULL OR owner_id=$1)
@@ -57,25 +72,29 @@ async function selectBatch(
            ELSE false
          END
        ORDER BY owner_id,run_id,kind,record_key
-       LIMIT $6 ${options.execute ? "FOR UPDATE" : ""}
+       LIMIT $6 ${execute ? "FOR UPDATE" : ""}
      )
-     SELECT owner_id,run_id,kind,record_key,
-       CASE WHEN ${analysis} THEN coalesce((
+     SELECT owner_id,run_id,kind,record_key
+       ${
+         execute
+           ? `,CASE WHEN ${analysis} THEN coalesce((
          SELECT jsonb_object_agg(j.position,coalesce((
            SELECT jsonb_object_agg(field,value) FROM jsonb_each(j.value) AS request(field,value)
            WHERE field IN ('state','questions')
          ),'{}'::jsonb))
          FROM jsonb_array_elements(payload->'judgments') WITH ORDINALITY AS j(value,position)
          WHERE jsonb_typeof(j.value)='object' AND NOT j.value ? 'evaluationKey'
-       ),'{}'::jsonb) ELSE '{}'::jsonb END AS requests
+       ),'{}'::jsonb) ELSE '{}'::jsonb END AS requests`
+           : ""
+       }
      FROM batch ORDER BY owner_id,run_id,kind,record_key`,
     [
-      options.owner ?? null,
+      owner ?? null,
       cursor?.owner_id ?? null,
       cursor?.run_id ?? null,
       cursor?.kind ?? null,
       cursor?.record_key ?? null,
-      options.batchSize,
+      batchSize,
     ],
   );
 }
@@ -84,6 +103,7 @@ async function compactBatch(
   client: Client,
   options: Options,
   cursor: RecordId | undefined,
+  batchSize: number,
   now: () => Date,
 ) {
   if (options.execute) assertExecutionWindow(now());
@@ -95,8 +115,11 @@ async function compactBatch(
       : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
   );
   try {
-    if (options.execute) await client.query("SET LOCAL lock_timeout='2s'");
-    const { rows } = await selectBatch(client, options, cursor);
+    if (options.execute)
+      await client.query(`SET LOCAL lock_timeout='2s';
+        SET LOCAL idle_in_transaction_session_timeout='30s';
+        SET LOCAL statement_timeout='30s'`);
+    const { rows } = await selectBatch(client, options, cursor, batchSize);
     const last = rows.at(-1);
     if (!last) {
       await client.query("COMMIT");
@@ -106,7 +129,7 @@ async function compactBatch(
       ...id,
       // Reuse the writer's canonical JSON hashing for pre-compaction rows.
       evaluation_keys: Object.fromEntries(
-        Object.entries(requests).map(([position, request]) => [
+        Object.entries(requests ?? {}).map(([position, request]) => [
           position,
           evaluationCacheKey(request),
         ]),
@@ -125,6 +148,8 @@ async function compactBatch(
                    (j.value - ${deadJudgmentFields}) ||
                    CASE WHEN b.evaluation_keys ? j.position::text THEN
                      jsonb_build_object('evaluationKey',b.evaluation_keys->j.position::text)
+                   WHEN $2::text IS NOT NULL AND NOT j.value ? 'evaluationKey' THEN
+                     jsonb_build_object('evaluationKey',$2::text)
                    ELSE '{}'::jsonb END
                  ELSE j.value END ORDER BY j.position
                )
@@ -149,14 +174,23 @@ async function compactBatch(
        SELECT left(record_key,strpos(record_key,':')) AS prefix,count(*) AS rows,
          sum(old_text_size - pg_column_size(payload::text)) AS estimated_bytes_saved
        FROM changed GROUP BY 1`,
-      [JSON.stringify(keys)],
+      [JSON.stringify(keys), options.execute ? null : dryRunKey],
     );
     await client.query("COMMIT");
-    return { cursor: last, stats: stats.rows };
+    const { requests: _requests, ...nextCursor } = last;
+    return { cursor: nextCursor, stats: stats.rows };
   } catch (error) {
-    await client.query("ROLLBACK");
+    // A disconnected session rolls back server-side.
+    await client.query("ROLLBACK").catch(() => {});
     throw error;
   }
+}
+
+function emptyTotals(): Totals {
+  return {
+    "analysis:": { rows: 0, estimatedBytesSaved: 0 },
+    "evaluation:": { rows: 0, estimatedBytesSaved: 0 },
+  };
 }
 
 export async function compactConsolidationRecords(
@@ -166,20 +200,37 @@ export async function compactConsolidationRecords(
 ) {
   if (!Number.isSafeInteger(options.batchSize) || options.batchSize < 1)
     throw new Error("--batch-size must be a positive integer");
-  const totals = {
-    "analysis:": { rows: 0, estimatedBytesSaved: 0 },
-    "evaluation:": { rows: 0, estimatedBytesSaved: 0 },
-  };
+  if (
+    options.maxRows !== undefined &&
+    (!Number.isSafeInteger(options.maxRows) || options.maxRows < 1)
+  )
+    throw new Error("--max-rows must be a positive integer");
+  const maxRows = options.maxRows ?? Infinity;
+  const totals = emptyTotals();
   let cursor: RecordId | undefined;
-  for (;;) {
-    const batch = await compactBatch(client, options, cursor, now);
-    if (!batch) return totals;
+  let processed = 0;
+  while (processed < maxRows) {
+    const batchSize = Math.min(options.batchSize, maxRows - processed);
+    const batch = await compactBatch(client, options, cursor, batchSize, now);
+    if (!batch) break;
+    let batchRows = 0;
+    let batchBytes = 0;
     for (const { prefix, rows, estimated_bytes_saved } of batch.stats) {
-      totals[prefix].rows += Number(rows);
-      totals[prefix].estimatedBytesSaved += Number(estimated_bytes_saved);
+      const count = Number(rows);
+      const bytes = Number(estimated_bytes_saved);
+      totals[prefix].rows += count;
+      totals[prefix].estimatedBytesSaved += bytes;
+      batchRows += count;
+      batchBytes += bytes;
     }
     cursor = batch.cursor;
+    processed += batchRows;
+    options.onBatch?.(
+      { cursor, rows: batchRows, estimatedBytesSaved: batchBytes },
+      totals,
+    );
   }
+  return totals;
 }
 
 async function main() {
@@ -189,12 +240,12 @@ async function main() {
       execute: { type: "boolean" },
       owner: { type: "string" },
       "batch-size": { type: "string", default: "500" },
+      "max-rows": { type: "string" },
     },
   });
   const execute = values.execute ?? false;
   if (execute && values["dry-run"])
     throw new Error("Choose either --dry-run or --execute");
-  if (execute) assertExecutionWindow(new Date());
   const connectionString = process.env.BRAIN_COMPACTION_DATABASE_URL;
   if (!connectionString)
     throw new Error("BRAIN_COMPACTION_DATABASE_URL is required");
@@ -210,20 +261,37 @@ async function main() {
   console.log(
     `Target host: ${client.host} (${execute ? "execute" : "dry-run"})`,
   );
+  client.on("error", (error) => {
+    console.error(`Database connection lost: ${error.message}`);
+    process.exitCode = 1;
+  });
+  let totals = emptyTotals();
   try {
+    if (execute) assertExecutionWindow(new Date());
     await client.connect();
-    const totals = await compactConsolidationRecords(client, {
+    await compactConsolidationRecords(client, {
       execute,
       batchSize: Number(values["batch-size"]),
       owner: values.owner,
+      maxRows:
+        values["max-rows"] === undefined
+          ? undefined
+          : Number(values["max-rows"]),
+      onBatch: ({ cursor, rows, estimatedBytesSaved }, committed) => {
+        totals = committed;
+        console.log(
+          `Batch: ${rows} rows, ${estimatedBytesSaved} estimated bytes saved, cursor ${JSON.stringify(cursor)}`,
+        );
+      },
     });
+  } finally {
+    console.log(execute ? "Committed totals" : "Dry-run totals");
     for (const [prefix, { rows, estimatedBytesSaved }] of Object.entries(
       totals,
     ))
       console.log(
         `${prefix} ${rows} rows, ${estimatedBytesSaved} estimated bytes saved`,
       );
-  } finally {
     await client.end();
   }
 }

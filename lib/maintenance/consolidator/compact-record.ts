@@ -14,7 +14,7 @@ export const compactEvaluationFields = [
   "promptVersion",
   "inputTokens",
   "outputTokens",
-] as const satisfies readonly (keyof Evaluation)[];
+] as const satisfies readonly Exclude<keyof Evaluation, "providerMetadata">[];
 
 type EvaluationFields = Pick<
   Evaluation,
@@ -32,9 +32,9 @@ export type CompactJudgment = PersistedEvaluation & {
 export function compactEvaluation(
   evaluation: EvaluationFields,
 ): PersistedEvaluation {
-  return Object.fromEntries(
-    compactEvaluationFields.map((field) => [field, evaluation[field]]),
-  ) as PersistedEvaluation;
+  const { answers, model, promptVersion, inputTokens, outputTokens } =
+    evaluation;
+  return { answers, model, promptVersion, inputTokens, outputTokens };
 }
 
 /** Drop repeated page text/prompts, including verification nested in decisions.

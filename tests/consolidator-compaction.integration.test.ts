@@ -206,6 +206,40 @@ test(
     );
     assert.equal(estimates.length, 2);
 
+    const query = t.mock.method(client, "query");
+    const progress: unknown[] = [];
+    assert.deepEqual(
+      await compactConsolidationRecords(client, {
+        owner,
+        execute: false,
+        batchSize: 500,
+        maxRows: 1,
+        onBatch: (batch) => progress.push(batch),
+      }),
+      {
+        "analysis:": { rows: 1, estimatedBytesSaved: estimates[0].bytes },
+        "evaluation:": { rows: 0, estimatedBytesSaved: 0 },
+      },
+    );
+    assert.ok(
+      query.mock.calls.every(
+        ({ arguments: [sql] }) => !String(sql).includes("AS requests"),
+      ),
+    );
+    query.mock.restore();
+    assert.deepEqual(progress, [
+      {
+        cursor: {
+          owner_id: owner,
+          run_id: "legacy",
+          kind: "record",
+          record_key: analysisKey,
+        },
+        rows: 1,
+        estimatedBytesSaved: estimates[0].bytes,
+      },
+    ]);
+
     const output = execFileSync(
       process.execPath,
       [
@@ -245,9 +279,27 @@ test(
     );
     assert.deepEqual(await records(), before);
 
-    const result = await compactConsolidationRecords(client, options, opening);
-    for (const { prefix, bytes } of estimates)
-      assert.deepEqual(result[prefix], { rows: 1, estimatedBytesSaved: bytes });
+    const capped = { ...options, batchSize: 500, maxRows: 1 };
+    const first = await compactConsolidationRecords(client, capped, opening);
+    assert.deepEqual(first, {
+      "analysis:": { rows: 1, estimatedBytesSaved: estimates[0].bytes },
+      "evaluation:": { rows: 0, estimatedBytesSaved: 0 },
+    });
+    assert.deepEqual(
+      (await records()).find(
+        (row) =>
+          row.owner_id === owner &&
+          row.run_id === "legacy" &&
+          row.kind === "record" &&
+          row.record_key === evaluationKey,
+      )?.payload,
+      fullEvaluation,
+    );
+    const second = await compactConsolidationRecords(client, capped, opening);
+    assert.deepEqual(second, {
+      "analysis:": { rows: 0, estimatedBytesSaved: 0 },
+      "evaluation:": { rows: 1, estimatedBytesSaved: estimates[1].bytes },
+    });
     const after = await records();
     const identity = ({
       owner_id,
