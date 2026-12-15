@@ -75,8 +75,11 @@ const { values } = parseArgs({
   },
 });
 
-async function save(path: string, value: unknown) {
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+async function save(path: string, value: unknown, flag: "w" | "wx" = "w") {
+  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, {
+    mode: 0o600,
+    flag,
+  });
 }
 async function synthetic(): Promise<Case[]> {
   return JSON.parse(
@@ -87,69 +90,27 @@ async function synthetic(): Promise<Case[]> {
 async function prepare() {
   if (!values.owner)
     throw new Error("--owner is required for read-only preparation");
+  const out = resolve(values.out as string);
+  const datasetPath = resolve(values.dataset as string);
+  const manifestPath = resolve(out, "manifest.json");
+  if (datasetPath === manifestPath)
+    throw new Error("--dataset must be distinct from the output manifest");
   loadEnvConfig(process.cwd());
   const client = new Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
   await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
     const window = `r.owner_id=$1 AND j.kind='consolidation' AND j.run_date>='2026-10-25' AND j.run_date<='2026-10-31'`;
-    const traces = await client.query(
-      `SELECT r.run_id,r.record_key,r.payload->'judgments' AS judgments FROM brain_consolidation_records r JOIN brain_jobs j ON j.owner_id=r.owner_id AND j.workflow_run_id=r.run_id WHERE ${window} AND r.record_key LIKE 'verification:%' AND jsonb_array_length(coalesce(r.payload->'judgments','[]'))>0 ORDER BY r.record_key`,
-      [values.owner],
-    );
-    if (
-      traces.rows.some((trace) =>
-        trace.judgments.some(
-          (judgment: { evaluationKey?: string }) => judgment.evaluationKey,
-        ),
-      )
-    )
-      throw new Error(
-        "Real-data preparation requires legacy full judgments. Compact diagnostics contain evaluation keys and answers, not replayable requests. Use a previously prepared private dataset or --synthetic-only.",
-      );
-    if (traces.rows.length < 4)
-      throw new Error(
-        "Insufficient legacy verification traces in the selected window.",
-      );
+    // Published screening, choice and verification cases can be replayed
+    // from a prepared private dataset. New preparation reconstructs capacity
+    // requests from snapshots because stored judgments are compact.
     const cases = await synthetic();
-    // Deterministic evenly spaced selection, fixed before either live result.
-    for (let i = 0; i < 4; i++) {
-      const trace = traces.rows[Math.floor((i * traces.rows.length) / 4)];
-      const judgment = trace.judgments[0];
-      cases.push({
-        id: `real-verification-${i + 1}`,
-        cohort: "real-verification",
-        request: { state: judgment.state, questions: judgment.questions },
-        source: {
-          runId: trace.run_id,
-          recordKey: trace.record_key,
-          judgmentIndex: 0,
-        },
-      });
-    }
-    // Project only the selected judgments in PostgreSQL, not the whole corpus.
-    for (const cohort of ["real-screening", "real-choice"] as const) {
-      const result = await client.query(
-        `SELECT r.run_id,r.record_key,q.ordinality-1 AS index,q.value->'state' AS state,q.value->'questions' AS questions FROM brain_consolidation_records r JOIN brain_jobs j ON j.owner_id=r.owner_id AND j.workflow_run_id=r.run_id CROSS JOIN LATERAL jsonb_array_elements(r.payload->'judgments') WITH ORDINALITY q(value,ordinality) WHERE ${window} AND r.record_key LIKE 'analysis:%' AND ${cohort === "real-screening" ? "q.value->'questions' ? 'duplicate'" : "EXISTS (SELECT 1 FROM jsonb_each(q.value->'questions') z WHERE z.value->>'type'='choice')"} ORDER BY r.record_key,q.ordinality LIMIT 4`,
-        [values.owner],
-      );
-      result.rows.forEach((r, i) => {
-        cases.push({
-          id: `${cohort}-${i + 1}`,
-          cohort,
-          request: { state: r.state, questions: r.questions },
-          source: {
-            runId: r.run_id,
-            recordKey: r.record_key,
-            judgmentIndex: Number(r.index),
-          },
-        });
-      });
-    }
     const failed = await client.query(
       `SELECT r.run_id,r.record_key,r.payload FROM brain_consolidation_records r JOIN brain_jobs j ON j.owner_id=r.owner_id AND j.workflow_run_id=r.run_id WHERE ${window} AND j.run_date='2026-10-30' AND r.record_key LIKE 'task-error:%' AND r.payload#>>'{error,code}'='max_tokens_exceeded' AND r.payload->>'stage'='analysis' ORDER BY r.record_key LIMIT 4`,
       [values.owner],
     );
+    if (!failed.rows.length)
+      throw new Error("No capacity failures in the selected window");
     const snapshotResult = await client.query(
       `SELECT payload FROM brain_consolidation_records WHERE owner_id=$1 AND run_id=$2 AND record_key LIKE 'snapshot:%'`,
       [values.owner, failed.rows[0].run_id],
@@ -168,7 +129,7 @@ async function prepare() {
         await analyzeTask(snapshot, task, async (request) => {
           const key = `evaluation:${fingerprint({ model: MODELS[0], request })}`;
           const found = await client.query(
-            `SELECT payload FROM brain_consolidation_records WHERE owner_id=$1 AND record_key=$2 AND created_at<'2026-10-31' ORDER BY created_at DESC LIMIT 1`,
+            `SELECT payload - 'providerMetadata' AS payload FROM brain_consolidation_records WHERE owner_id=$1 AND record_key=$2 AND created_at<'2026-10-31' ORDER BY created_at DESC LIMIT 1`,
             [values.owner, key],
           );
           if (found.rows[0]) return found.rows[0].payload as Evaluation;
@@ -188,24 +149,14 @@ async function prepare() {
       });
     }
     const dataset: Dataset = {
-      version: "consolidation-models-v1",
+      version: "consolidation-models-capacity-v1",
       createdAt: new Date().toISOString(),
       cutoff: "2026-10-31T23:59:59Z",
       cases,
     };
-    const out = resolve(values.out as string);
     await mkdir(out, { recursive: true, mode: 0o700 });
-    await save(resolve(values.dataset as string), dataset);
-    await save(
-      resolve(out, "blind-real-review.json"),
-      cases.filter((c) => c.cohort === "real-verification"),
-    );
-    await mkdir(DIRECTORY, { recursive: true });
-    await save(
-      resolve(DIRECTORY, "synthetic.json"),
-      cases.filter((c) => c.cohort === "synthetic"),
-    );
-    await save(resolve(DIRECTORY, "manifest.json"), {
+    await save(datasetPath, dataset, "wx");
+    await save(manifestPath, {
       ...dataset,
       cases: cases.map(({ request, expected, ...c }) => ({
         ...c,

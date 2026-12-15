@@ -144,8 +144,9 @@ node --import tsx scripts/consolidation-model-benchmark.ts --synthetic-only \
   --out /tmp/consolidation-model-benchmark-synthetic --repeats 2 --budget 0.2
 
 # Read-only database access; requires an explicitly chosen owner ID.
-# Private dataset path is /tmp/consolidation-model-benchmark-private/dataset.json.
-node --import tsx scripts/consolidation-model-benchmark.ts --prepare --owner OWNER_ID
+# Use a new private dataset path for each preparation.
+node --import tsx scripts/consolidation-model-benchmark.ts --prepare --owner OWNER_ID \
+  --dataset /tmp/consolidation-model-benchmark-private/capacity-v1.json
 
 # Requires specific authorization to send these private requests to both models.
 node --import tsx scripts/consolidation-model-benchmark.ts --real-only \
@@ -156,9 +157,12 @@ Reports contain model scores but no original page text. Do not commit private
 datasets, blind-review evidence or raw responses. The dataset's initial full
 fingerprint is `90b8f084c77aab0df15110a41210b6047ec5e30d892c868a7ad7c141dd83cb19`;
 each report includes the fingerprint of its filtered cohort.
-Exact private replay requires the saved dataset. Preparing it again can select
-new records or reconstruct requests differently after changes to analysis code;
-compare request hashes before treating it as the same benchmark.
+Exact private replay of the published screening, choice, and verification
+cohorts requires the original saved dataset. New preparation combines synthetic
+cases with capacity requests reconstructed from snapshots. It writes the
+private dataset to `--dataset` and its manifest to `--out`, and fails if the
+dataset path already exists. Pass the new `--dataset` path to replay that cohort
+and compare request hashes before treating it as the same benchmark.
 
 ## Current sources
 

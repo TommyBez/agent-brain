@@ -180,11 +180,20 @@ test(
       state: { pages: snapshot.pages.slice(0, 2).map(evidencePage) },
       questions: screeningQuestions(true),
     };
-    await saveConsolidationRecord(owner, "cache", evaluationCacheKey(request), {
-      ...parseEvaluation(request, evaluationResponse(request)),
-      inputTokens: null,
-      providerMetadata: { trace: "synthetic".repeat(900) },
-    });
+    // Seed a legacy evaluation directly to exercise the cache's DB projection.
+    await pool.query(
+      `INSERT INTO brain_consolidation_records (owner_id,run_id,kind,record_key,payload)
+       VALUES ($1,'cache','record',$2,$3)`,
+      [
+        owner,
+        evaluationCacheKey(request),
+        {
+          ...parseEvaluation(request, evaluationResponse(request)),
+          inputTokens: null,
+          providerMetadata: { trace: "synthetic".repeat(900) },
+        },
+      ],
+    );
 
     const cachedTask = snapshotTasks.find(
       (task) => task.pageIds.join() === [company, source].join(),
@@ -448,13 +457,14 @@ test(
         record_key.startsWith("verification:") && payload.judgments.length,
     );
     assert.deepEqual(verification?.payload, firstVerification);
-    // Captured on 258fd8f with the same fixture and byte counter.
+    // The nightly record digest omits provider metadata on five evaluations.
+    // The remaining digests match the baseline captured on 258fd8f.
     assert.deepEqual(digests, {
       tasks: "7d540774d945f82e237822e89f38b39ff2bdb0b1ff31bca576205a1d791dc301",
       decisions:
         "afcac504733d85ab59aad82f0e8382bbaf69458061185b380dd29ee4f31142f2",
       records:
-        "36203055d9bf469673d5b54c449b09e80073627d72e4a562fdc3a695b2ac8ace",
+        "e6a21a9941ff1544291cad7fd25aacb8249b806f24ef05a4e72df9818544957d",
       pagesAndRevisions:
         "a65baa39ef7a446ea2bcd9e1b2ea3a156650558cd4d84da17fefa517bbe3bce2",
     });

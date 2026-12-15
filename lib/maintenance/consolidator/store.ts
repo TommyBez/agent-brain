@@ -5,7 +5,12 @@ import { BrainError, LINK_TYPES, MAX_PAGE_CHARACTERS } from "../../brain/types";
 import { assertOwner } from "../../brain/utils";
 import { canonicalJson, fingerprint } from "../../canonical-json";
 import { getPool, transaction } from "../../db";
-import { compactEvaluationFields, compactRecord } from "./compact-record";
+import {
+  compactEvaluation,
+  compactEvaluationFields,
+  compactRecord,
+  type PersistedEvaluation,
+} from "./compact-record";
 import { type RecordKey, recordKeys } from "./keys";
 import { hydrateSnapshot } from "./snapshot";
 import type {
@@ -146,6 +151,13 @@ function validateChangeSet(changeSet: ChangeSet) {
     invalid("The resulting links must match the structured draft exactly.");
 }
 
+function payloadProjection(key: string) {
+  if (key.startsWith("evaluation:"))
+    return (record: unknown) => compactEvaluation(record as Evaluation);
+  if (/^(analysis:|incomplete-analysis:|verification:|decision:)/.test(key))
+    return compactRecord;
+}
+
 /** Immutable, content-bound audit records kept outside the knowledge corpus. */
 export async function saveConsolidationRecord(
   ownerId: string,
@@ -156,9 +168,8 @@ export async function saveConsolidationRecord(
   assertOwner(ownerId);
   identifier.parse(runId);
   identifier.parse(key);
-  const compact =
-    /^(analysis:|incomplete-analysis:|verification:|decision:)/.test(key);
-  const value = serialized(compact ? compactRecord(record) : record);
+  const project = payloadProjection(key);
+  const value = serialized(project ? project(record) : record);
   const result = await getPool().query(
     `INSERT INTO brain_consolidation_records (owner_id,run_id,kind,record_key,payload)
      VALUES ($1,$2,'record',$3,$4::jsonb)
@@ -166,14 +177,14 @@ export async function saveConsolidationRecord(
      WHERE brain_consolidation_records.payload=EXCLUDED.payload RETURNING record_key`,
     [ownerId, runId, key, value],
   );
-  if (!result.rowCount && compact) {
-    // A Workflow retry may meet a full judgment saved before this deployment.
+  if (!result.rowCount && project) {
+    // A Workflow retry may meet a full evaluation or judgment from an older writer.
     // Accept identical compact diagnostics without rewriting that legacy row.
     const previous = await readRecord(ownerId, runId, key);
     if (
       previous &&
       isDeepStrictEqual(
-        JSON.parse(serialized(compactRecord(previous))),
+        JSON.parse(serialized(project(previous))),
         JSON.parse(value),
       )
     )
@@ -279,33 +290,22 @@ export async function beginConsolidationRun(
 const pickPayload = `(SELECT COALESCE(jsonb_object_agg(field, payload->field), '{}'::jsonb)
     FROM unnest($3::text[]) AS fields(field) WHERE payload ? field)`;
 
-const splitFields = [
-  ...compactEvaluationFields,
-  "providerMetadata",
-] as const satisfies readonly (keyof Evaluation)[];
-
 export async function findConsolidationEvaluation(
   ownerId: string,
   key: ReturnType<typeof recordKeys.evaluation>,
-  includeSplitMetadata: boolean,
   runId?: string,
-): Promise<Pick<Evaluation, (typeof splitFields)[number]> | null> {
+): Promise<PersistedEvaluation | null> {
   assertOwner(ownerId);
   identifier.parse(key);
   if (runId !== undefined) identifier.parse(runId);
   const result = await getPool().query<{
-    payload: Pick<Evaluation, (typeof splitFields)[number]>;
+    payload: PersistedEvaluation;
   }>(
     `SELECT ${pickPayload} AS payload FROM brain_consolidation_records
      WHERE owner_id=$1 AND kind='record' AND record_key=$2
        AND ($4::text IS NULL OR run_id=$4)
      ORDER BY created_at DESC,run_id DESC LIMIT 1`,
-    [
-      ownerId,
-      key,
-      includeSplitMetadata ? splitFields : compactEvaluationFields,
-      runId ?? null,
-    ],
+    [ownerId, key, compactEvaluationFields, runId ?? null],
   );
   return result.rows[0]?.payload ?? null;
 }
