@@ -16,6 +16,7 @@
     "apo": "node --import tsx scripts/optimize-jev.ts",
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check && node scripts/check-schema-migrations.mjs",
+    "consolidation:compact": "node --import tsx scripts/compact-consolidation-records.ts",
     "vercel-build": "pnpm db:migrate && next build"
   },
   "dependencies": {

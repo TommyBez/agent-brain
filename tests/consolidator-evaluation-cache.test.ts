@@ -62,7 +62,14 @@ test("a later split failure preserves successful evaluations for a subsequent ru
   };
   const request: EvaluationRequest = {
     state: { text: "Complete source evidence." },
-    questions: { a: question, b: question },
+    questions: {
+      a: {
+        type: "choice",
+        instructions: "Which source documents the fact?",
+        criteria: { primary: "Primary source", secondary: "Secondary source" },
+      },
+      b: question,
+    },
   };
   let failSecond = true;
   const calls: string[] = [];
@@ -76,11 +83,22 @@ test("a later split failure preserves successful evaluations for a subsequent ru
         retryable: false,
         reason: "max_tokens_exceeded",
       });
+    const first = ids[0] === "a";
     return {
       model: JEV_MODEL,
-      answers: { [ids[0]]: { type: "boolean", probability: 0.9 } },
+      answers: first
+        ? {
+            a: {
+              type: "choice",
+              choice: "primary",
+              probabilities: { primary: 0.9, secondary: 0.1 },
+            },
+          }
+        : { b: { type: "boolean", probability: 0.9 } },
       usage: { inputTokens: 10, outputTokens: 1 },
-      providerMetadata: { trace: ids[0] },
+      providerMetadata: first
+        ? { trace: "a", typesafe: { confidence: { a: 0.8 } } }
+        : { trace: "b" },
     } as T;
   };
   await assert.rejects(evaluatePersisted("owner", "run-1", request, send));
@@ -91,12 +109,19 @@ test("a later split failure preserves successful evaluations for a subsequent ru
   const result = await evaluatePersisted("owner", "run-2", request, send);
   assert.deepEqual(calls, ["a,b", "b"]);
   assert.deepEqual(Object.keys(result.answers), ["a", "b"]);
+  assert.deepEqual(result.answers.a, {
+    type: "choice",
+    choice: "primary",
+    probabilities: { primary: 0.9, secondary: 0.1 },
+    confidence: 0.8,
+  });
   assert.equal(result.inputTokens, 20);
   calls.length = 0;
   const { providerMetadata, ...verdict } = result;
   assert.deepEqual(providerMetadata, {
-    batches: [{ trace: "a" }, { trace: "b" }],
+    batches: [null, { trace: "b" }],
   });
+  assert.deepEqual(saved.get(`owner:${evaluationCacheKey(request)}`), verdict);
   assert.deepEqual(
     await evaluatePersisted("owner", "run-3", request, send),
     verdict,

@@ -162,11 +162,7 @@ test(
         );
         assert.equal(error.mock.callCount(), 0);
         assert.equal(
-          await findConsolidationEvaluation(
-            owner,
-            evaluationCacheKey(input),
-            false,
-          ),
+          await findConsolidationEvaluation(owner, evaluationCacheKey(input)),
           null,
         );
         error.mock.restore();
