@@ -113,9 +113,11 @@ async function compactBatch(
       ),
     }));
     if (options.execute) assertExecutionWindow(now());
+    // Measure both JSONB values as rendered text so TOAST compression and
+    // out-of-line storage cannot skew the payload estimate.
     const stats = await client.query<BatchStats>(
       `WITH projected AS MATERIALIZED (
-         SELECT owner_id,run_id,kind,record_key,pg_column_size(payload) AS old_size,
+         SELECT owner_id,run_id,kind,record_key,pg_column_size(payload::text) AS old_text_size,
            CASE WHEN ${evaluation} THEN payload - 'providerMetadata'
              ELSE jsonb_set(payload,'{judgments}',(
                SELECT jsonb_agg(
@@ -140,12 +142,12 @@ async function compactBatch(
                 FROM projected p
                 WHERE (r.owner_id,r.run_id,r.kind,r.record_key)=(p.owner_id,p.run_id,p.kind,p.record_key)
                   AND r.payload IS DISTINCT FROM p.payload
-                RETURNING p.record_key,p.old_size,p.payload`
-             : "SELECT record_key,old_size,payload FROM projected"
+                RETURNING p.record_key,p.old_text_size,p.payload`
+             : "SELECT record_key,old_text_size,payload FROM projected"
          }
        )
        SELECT left(record_key,strpos(record_key,':')) AS prefix,count(*) AS rows,
-         sum(old_size - pg_column_size(payload)) AS estimated_bytes_saved
+         sum(old_text_size - pg_column_size(payload::text)) AS estimated_bytes_saved
        FROM changed GROUP BY 1`,
       [JSON.stringify(keys)],
     );

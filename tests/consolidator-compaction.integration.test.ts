@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { Client } from "pg";
-import { fingerprint } from "../lib/canonical-json";
 import { getPool } from "../lib/db";
 import { evaluationCacheKey } from "../lib/maintenance/consolidator/evaluation-cache";
 import { JEV_MODEL } from "../lib/maintenance/consolidator/jev";
@@ -52,9 +51,7 @@ test(
 
     const request: EvaluationRequest = {
       state: {
-        z: Array.from({ length: 32 }, (_, i) => fingerprint(`🧪${i}`)).join(
-          " ",
-        ),
+        z: "🧪 Synthetic evidence. ".repeat(1_000),
         a: { "10": [2, 1], "2": null },
       },
       questions: {
@@ -73,7 +70,7 @@ test(
       ...evaluation,
       answers: { objective: { type: "boolean" as const, probability: 0.2 } },
     };
-    const metadata = { gateway: { trace: "Synthetic trace. ".repeat(24) } };
+    const metadata = { gateway: { trace: "Synthetic trace. ".repeat(1_000) } };
     const fullEvaluation = { ...evaluation, providerMetadata: metadata };
     const evaluationKey = evaluationCacheKey(request);
     const secondKey = evaluationCacheKey(secondRequest);
@@ -93,6 +90,7 @@ test(
       { ...evaluation, evaluationKey },
       { ...secondEvaluation, evaluationKey: secondKey },
     ];
+    const compactAnalysis = { ...analysis, judgments: storedJudgments };
 
     await saveConsolidationRecord(owner, "compact", analysisKey, {
       ...analysis,
@@ -179,10 +177,7 @@ test(
     await saveConsolidationRecord(owner, "legacy", analysisKey, analysis);
     const before = await records();
     const same = before.find((row) => row.record_key === compactAnalysisKey);
-    assert.deepEqual(same?.payload, {
-      ...analysis,
-      judgments: storedJudgments,
-    });
+    assert.deepEqual(same?.payload, compactAnalysis);
     const storedEvaluation = before.find((row) => row.record_key === secondKey);
     assert.deepEqual(storedEvaluation?.payload, secondEvaluation);
 
@@ -194,6 +189,22 @@ test(
     assert.deepEqual(cacheBefore.evaluation, evaluation);
     assert.deepEqual(cacheBefore.olderEvaluation, secondEvaluation);
     assert.deepEqual(cacheBefore.compactEvaluation, secondEvaluation);
+
+    const { rows: estimates } = await pool.query<{
+      prefix: "analysis:" | "evaluation:";
+      compressed: boolean;
+      bytes: number;
+    }>(
+      `SELECT CASE WHEN record_key=$2 THEN 'analysis:' ELSE 'evaluation:' END AS prefix,
+         pg_column_compression(payload) IS NOT NULL AS compressed,
+         octet_length(payload::text) -
+           octet_length((CASE WHEN record_key=$2 THEN $4::jsonb ELSE $5::jsonb END)::text) AS bytes
+       FROM brain_consolidation_records
+       WHERE owner_id=$1 AND run_id='legacy' AND kind='record' AND record_key IN ($2,$3)
+       ORDER BY record_key`,
+      [owner, analysisKey, evaluationKey, compactAnalysis, evaluation],
+    );
+    assert.equal(estimates.length, 2);
 
     const output = execFileSync(
       process.execPath,
@@ -212,8 +223,14 @@ test(
       },
     );
     assert.match(output, /\(dry-run\)/);
-    assert.match(output, /analysis: 1 rows, [1-9]\d* estimated bytes saved/);
-    assert.match(output, /evaluation: 1 rows, [1-9]\d* estimated bytes saved/);
+    for (const { prefix, compressed, bytes } of estimates) {
+      assert.equal(compressed, true, prefix);
+      assert.ok(bytes > 0, prefix);
+      assert.ok(
+        output.includes(`${prefix} 1 rows, ${bytes} estimated bytes saved`),
+        output,
+      );
+    }
     assert.deepEqual(await records(), before);
 
     const options = { owner, execute: true, batchSize: 1 };
@@ -229,8 +246,8 @@ test(
     assert.deepEqual(await records(), before);
 
     const result = await compactConsolidationRecords(client, options, opening);
-    assert.equal(result["analysis:"].rows, 1);
-    assert.equal(result["evaluation:"].rows, 1);
+    for (const { prefix, bytes } of estimates)
+      assert.deepEqual(result[prefix], { rows: 1, estimatedBytesSaved: bytes });
     const after = await records();
     const identity = ({
       owner_id,
