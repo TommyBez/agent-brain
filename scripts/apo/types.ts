@@ -81,7 +81,7 @@ export const configSchema = z
     optimizerModel: z
       .string()
       .min(1)
-      .default("deepseek/deepseek-v4.1-flash-1017"),
+      .default("deepseek/deepseek-v4.1-flash-1214"),
     judgeModels: z.array(z.string().min(1)).default([]),
     optimizerMaxTokens: z.number().int().min(1000).max(16000).default(8192),
     optimizerTemperature: z.number().min(0).max(2).default(0),

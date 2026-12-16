@@ -49,7 +49,7 @@ export async function presentAccountCount() {
   );
   return rows[0]?.count ?? 0;
 }
-export const EDITOR_MODEL = "deepseek/deepseek-v4.1-flash-1017";
+export const EDITOR_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 
 type TokenPrice = Readonly<{ input: number; output: number }>;
 const jevPrice: TokenPrice = { input: 42, output: 0 };
